@@ -144,16 +144,20 @@ test('OMP rejects malformed JSONL records', () => {
   for (const output of [encode(events()) + '{', encode(events()) + 'null\n', encode(events()) + '[]\n']) assert.throws(() => parseOmpReview(output), /invalid JSONL/);
 });
 
-test('OMP names a final_review run in shell command position, not mentions of it', () => {
+test('OMP names a final_review that OMP ran as a bash tool command', () => {
+  const bash = (id, command, toolCommands) => [
+    { type: 'tool_execution_start', toolName: 'bash', toolCallId: id, args: { command } },
+    { type: 'tool_execution_end', toolName: 'bash', toolCallId: id, isError: false, result: { content: [{ type: 'text', text: '' }], ...(toolCommands ? { details: { toolCommands } } : {}) } },
+  ];
   const shell = [
-    { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b1', args: { command: 'cat > "$TMPDIR/r.json" <<EOF\n{}\nEOF\nfinal_review @"$TMPDIR/r.json"' } },
-    { type: 'tool_execution_end', toolName: 'bash', toolCallId: 'b1', isError: false, result: { content: [{ type: 'text', text: 'Review captured.' }] } },
-    ...['grep -rn final_reviewer src', 'rg final_review src', 'cat final_review.mjs', 'ls; cat src/final_review'].map((command, index) => ({ type: 'tool_execution_start', toolName: 'bash', toolCallId: `g${index}`, args: { command } })),
-    { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b3', args: { command: 'cd /tmp && final_review --help' } },
+    // Mentions are not runs: no toolCommands record.
+    ...bash('g1', 'rg final_review src'),
+    ...bash('h1', 'final_review --help', [{ tool: 'final_review', mode: 'help', exitCode: 0 }]),
+    ...bash('x1', 'final_review @"$TMPDIR/r.json"', [{ tool: 'final_review', mode: 'execute', exitCode: 0, args: {} }]),
     events().at(-1),
   ];
-  assert.throws(() => parseOmpReview(encode(shell)), /0 started, 0 completed, 0 rejected; 2 bash commands ran final_review as a shell command/);
-  assert.throws(() => parseOmpReview(encode([events().at(-1)])), error => !/bash commands/.test(error.message));
+  assert.throws(() => parseOmpReview(encode(shell)), /0 started, 0 completed, 0 rejected; final_review ran 1x as a bash tool command/);
+  assert.throws(() => parseOmpReview(encode([...bash('g1', 'rg final_review src'), events().at(-1)])), error => !/bash tool command/.test(error.message));
 });
 
 test('trusted extension narrows active tools, blocks mutation and requires unique submission', async () => {
