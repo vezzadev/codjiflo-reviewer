@@ -144,9 +144,20 @@ test('OMP rejects malformed JSONL records', () => {
   for (const output of [encode(events()) + '{', encode(events()) + 'null\n', encode(events()) + '[]\n']) assert.throws(() => parseOmpReview(output), /invalid JSONL/);
 });
 
+test('OMP names a final_review that ran as a bash command instead of a tool', () => {
+  const shell = [
+    { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b1', args: { command: 'cat > "$TMPDIR/r.json" <<EOF\n{}\nEOF\nfinal_review @"$TMPDIR/r.json"' } },
+    { type: 'tool_execution_end', toolName: 'bash', toolCallId: 'b1', isError: false, result: { content: [{ type: 'text', text: 'Review captured.' }] } },
+    { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b2', args: { command: 'grep -rn final_reviewer src' } },
+    events().at(-1),
+  ];
+  assert.throws(() => parseOmpReview(encode(shell)), /0 started, 0 completed, 0 rejected; 1 bash commands invoked final_review/);
+  assert.throws(() => parseOmpReview(encode([events().at(-1)])), error => !/bash commands/.test(error.message));
+});
+
 test('trusted extension narrows active tools, blocks mutation and requires unique submission', async () => {
   const handlers = new Map(); let tool; const active = [];
-  const shape = { strict() { return this; }, int() { return this; }, min() { return this; } };
+  const shape = { strict() { return this; }, int() { return this; }, min() { return this; }, describe() { return this; } };
   const zod = Object.fromEntries(['object', 'string', 'enum', 'array', 'number'].map(name => [name, () => shape]));
   reviewExtension({ zod, on: (name, handler) => handlers.set(name, handler), registerTool: definition => { tool = definition; }, setActiveTools: names => active.push(names) });
   await handlers.get('session_start')(); await handlers.get('before_agent_start')();

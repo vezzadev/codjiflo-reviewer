@@ -25,12 +25,17 @@ try {
   // The Git fixture isolates HOME for git configuration. Restore only the normal
   // user roots for the native reviewer so OMP keeps its real shared auth store.
   // Git's explicit isolated config paths remain in effect.
+  // The process log is a readable transcript; tee OMP's raw JSONL protocol for the assertions.
+  const raw = join(proof, 'omp-stdout.jsonl');
+  const wrapper = join(proof, 'omp-tee.sh');
+  await writeFile(wrapper, `#!/usr/bin/env bash\nset -o pipefail\n${JSON.stringify(process.env.CODJIFLO_OMP_BIN || 'omp')} "$@" | tee ${JSON.stringify(raw)}\n`, { mode: 0o700 });
   const providerEnv = {
     HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-    CODJIFLO_OMP_BIN: process.env.CODJIFLO_OMP_BIN || 'omp',
+    CODJIFLO_OMP_BIN: wrapper,
   };
-  log = await f.run({ preset, full: true, providerEnv, timeoutMs: 46 * 60 * 1000 });
+  await f.run({ preset, full: true, providerEnv, timeoutMs: 46 * 60 * 1000 });
+  log = await readFile(raw, 'utf8');
   const records = log.split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
   const calls = records.filter(event => event.type === 'tool_execution_start');
   const completions = records.filter(event => event.type === 'tool_execution_end');

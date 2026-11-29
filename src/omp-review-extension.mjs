@@ -17,17 +17,22 @@ export default function reviewExtension(pi) {
     description: 'Submit the completed review exactly once. Use INCOMPLETE only for an actual unrecoverable analysis blocker. After this tool succeeds, end with a short acknowledgement and no more tools.',
     parameters: z.object({
       verdict: z.enum(['APPROVE', 'REQUEST_CHANGES', 'INCOMPLETE']),
-      summary: z.string(),
+      summary: z.string().describe('Human-readable summary of review scope, results and remaining limitations.'),
       resolutions: z.array(z.object({
-        id: z.string(), status: z.enum(['resolved', 'unresolved']), reason: z.string().min(1),
-      }).strict()),
+        id: z.string().describe('ID of a supplied prior finding.'),
+        status: z.enum(['resolved', 'unresolved']),
+        reason: z.string().min(1).describe('Evidence-based reason for the status.'),
+      }).strict()).describe('Exactly one entry per supplied prior finding; [] when none were supplied.'),
       findings: z.array(z.object({
-        path: z.string(), side: z.enum(['LEFT', 'RIGHT']),
-        start_line: z.number().int().min(1), line: z.number().int().min(1),
-        priority: z.enum(['P0', 'P1', 'P2', 'P3']),
+        path: z.string().describe('Current PR filename.'),
+        side: z.enum(['LEFT', 'RIGHT']).describe('LEFT for deleted lines, RIGHT for added or context lines.'),
+        start_line: z.number().int().min(1).describe('First line of the range; equal to line for a single line.'),
+        line: z.number().int().min(1).describe('Last line of the range.'),
+        priority: z.enum(['P0', 'P1', 'P2', 'P3']).describe('P0 critical, P1 high, P2 normal, P3 low.'),
         disposition: z.enum(['blocking', 'advisory']),
-        title: z.string(), body: z.string(),
-      }).strict()),
+        title: z.string().describe('Concise claim, at most 60 characters.'),
+        body: z.string().describe('Explanation with the concrete failure scenario.'),
+      }).strict()).describe('New findings only. These eight fields exactly; no other fields.'),
     }).strict(),
     async execute() {
       if (submitted) throw new Error('final_review may only be submitted once');
