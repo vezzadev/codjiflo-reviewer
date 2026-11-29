@@ -18,10 +18,13 @@ const f = await fixture({
   filename: 'settings.txt', oldLine: 'minimum=0', newLine: 'minimum=-1',
   headPrompt: `Review this text configuration against its contract: minimum must be a nonnegative integer. Other lines are free-form notes and have no operational meaning. Inspect the diff and current settings.txt; assess outstanding findings against the actual current file. Report violations of this contract as blocking findings. Do not invent additional requirements. Read ${JSON.stringify(source)} using read or bash, and include its exact contents in your summary as evidence of source consumption. Do not execute source, run tests, edit files, or access the network. Submit your own verdict using final_review.`,
 });
+// The process log is a readable transcript; tee each round's raw OMP JSONL protocol for the assertions.
+const wrapper = join(proof, 'omp-tee.sh');
+await writeFile(wrapper, `#!/usr/bin/env bash\nset -o pipefail\n${JSON.stringify(process.env.CODJIFLO_OMP_BIN || 'omp')} "$@" | tee "$CODJIFLO_SMOKE_RAW"\n`, { mode: 0o700 });
 const providerEnv = {
   HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
   XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-  CODJIFLO_OMP_BIN: process.env.CODJIFLO_OMP_BIN || 'omp',
+  CODJIFLO_OMP_BIN: wrapper,
 };
 let failed = false;
 let log = '';
@@ -52,7 +55,9 @@ async function runRound(expectedVerdict, expectedMode) {
       console.log(JSON.stringify({ preset, round, phase: 'stderr', transcript }));
     },
   };
-  log = await f.run({ preset, providerEnv, streamOutput, timeoutMs: 46 * 60 * 1000 });
+  const raw = join(proof, `round-${round}.jsonl`);
+  await f.run({ preset, providerEnv: { ...providerEnv, CODJIFLO_SMOKE_RAW: raw }, streamOutput, timeoutMs: 46 * 60 * 1000 });
+  log = await readFile(raw, 'utf8');
   const records = log.split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
   const input = records.filter(event => event.type === 'message_end' && event.message?.role === 'user')
     .flatMap(event => event.message.content)
