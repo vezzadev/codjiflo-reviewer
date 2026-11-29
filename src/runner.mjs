@@ -99,9 +99,10 @@ export function parseOmpReview(stdout) {
       || !matchesSchema(starts[0].args, schema)) {
     // Counts only: with withheld logs this message is the sole diagnostic, and call arguments are review content.
     const failed = allEnds.filter(event => event.isError !== false).length;
-    // OMP 19.1+ tool commands: a final_review run inside bash never reaches this parser as its own tool.
-    const viaShell = events.filter(event => event.type === 'tool_execution_start' && event.toolName === 'bash' && /(?:^|[\s;&|(])final_review\b/.test(event.args?.command ?? '')).length;
-    const detail = `${allStarts.length} started, ${allEnds.length} completed, ${failed} rejected${starts.length === 1 && ends.length === 1 && ends[0].isError === false ? ', arguments or ordering invalid' : ''}${viaShell ? `; ${viaShell} bash commands invoked final_review, which OMP mounted as a shell command instead of a tool` : ''}`;
+    // A final_review run inside bash (OMP 19.1+ tool commands) never reaches this parser as a tool.
+    // Count only command position, so greps and file names that mention the tool do not.
+    const viaShell = events.filter(event => event.type === 'tool_execution_start' && event.toolName === 'bash' && /(?:^|[\n;&|(]|\$\()\s*final_review(?=\s|$)/.test(event.args?.command ?? '')).length;
+    const detail = `${allStarts.length} started, ${allEnds.length} completed, ${failed} rejected${starts.length === 1 && ends.length === 1 && ends[0].isError === false ? ', arguments or ordering invalid' : ''}${viaShell ? `; ${viaShell} bash commands ran final_review as a shell command` : ''}`;
     throw new Error(`OMP review failed: missing, duplicate, failed or malformed final_review result (final_review calls: ${detail}).`);
   }
   return starts[0].args;

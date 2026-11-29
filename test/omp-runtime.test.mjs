@@ -144,14 +144,15 @@ test('OMP rejects malformed JSONL records', () => {
   for (const output of [encode(events()) + '{', encode(events()) + 'null\n', encode(events()) + '[]\n']) assert.throws(() => parseOmpReview(output), /invalid JSONL/);
 });
 
-test('OMP names a final_review that ran as a bash command instead of a tool', () => {
+test('OMP names a final_review run in shell command position, not mentions of it', () => {
   const shell = [
     { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b1', args: { command: 'cat > "$TMPDIR/r.json" <<EOF\n{}\nEOF\nfinal_review @"$TMPDIR/r.json"' } },
     { type: 'tool_execution_end', toolName: 'bash', toolCallId: 'b1', isError: false, result: { content: [{ type: 'text', text: 'Review captured.' }] } },
-    { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b2', args: { command: 'grep -rn final_reviewer src' } },
+    ...['grep -rn final_reviewer src', 'rg final_review src', 'cat final_review.mjs', 'ls; cat src/final_review'].map((command, index) => ({ type: 'tool_execution_start', toolName: 'bash', toolCallId: `g${index}`, args: { command } })),
+    { type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b3', args: { command: 'cd /tmp && final_review --help' } },
     events().at(-1),
   ];
-  assert.throws(() => parseOmpReview(encode(shell)), /0 started, 0 completed, 0 rejected; 1 bash commands invoked final_review/);
+  assert.throws(() => parseOmpReview(encode(shell)), /0 started, 0 completed, 0 rejected; 2 bash commands ran final_review as a shell command/);
   assert.throws(() => parseOmpReview(encode([events().at(-1)])), error => !/bash commands/.test(error.message));
 });
 

@@ -36,18 +36,16 @@ async function runRound(expectedVerdict, expectedMode) {
   console.log(JSON.stringify({ preset, round, phase: 'review-start', transcript }));
   let pending = '';
   const streamOutput = {
+    // stdout is the readable transcript; its tool headers ("▶ name") and assistant errors drive progress.
     stdout(text) {
       appendFileSync(transcript, text);
       pending += text;
       const lines = pending.split('\n');
       pending = lines.pop();
       for (const line of lines) {
-        let event;
-        try { event = JSON.parse(line); } catch { continue; }
-        if (event.type === 'tool_execution_start') console.log(JSON.stringify({ preset, round, tool: event.toolName }));
-        if (event.message?.stopReason === 'error' || /retry|error/.test(event.type)) {
-          console.log(JSON.stringify({ preset, round, phase: 'provider-diagnostic', event: event.type, transcript }));
-        }
+        const tool = /^▶ (\S+)/.exec(line)?.[1];
+        if (tool) console.log(JSON.stringify({ preset, round, tool }));
+        if (line.startsWith('assistant error')) console.log(JSON.stringify({ preset, round, phase: 'provider-diagnostic', line: line.slice(0, 200), transcript }));
       }
     },
     stderr(text) {
