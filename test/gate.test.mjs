@@ -11,11 +11,13 @@ import { repositorySettings } from '../src/repositories.mjs';
 const cli = fileURLToPath(new URL('../bin/codjiflo-reviewer.mjs', import.meta.url));
 
 // Loopback GitHub serving the one comment the dispatch inputs point at.
-async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body = '@codjiflo-reviewer review', approved = 'alice', pr = true, visibility = { private: false }, args, redispatchOf = '', prComments = [], createdAt = '2026-11-17T03:20:00Z', lookupStatuses = [], postStatus = 200 } = {}) {
+async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body = '@codjiflo-reviewer review', approved = 'alice', pr = true, visibility = { private: false }, args, redispatchOf = '', prComments = [], createdAt = '2026-11-17T03:20:00Z', lookupStatuses = [], postStatus = 200, commentHtmlUrl, issueHtmlUrl, serverUrl = '' } = {}) {
   const temp = await mkdtemp(join(tmpdir(), 'codjiflo-gate-'));
   const requests = [];
   const comments = [];
   const failures = [...lookupStatuses];
+  const defaultHtmlUrl = `https://github.example/${repo}/${pr ? 'pull' : 'issues'}/2025#issuecomment-6451172747`;
+  const resolvedCommentHtmlUrl = commentHtmlUrl === undefined ? defaultHtmlUrl : commentHtmlUrl;
   const server = createServer(async (request, response) => {
     requests.push(`${request.method} ${request.url} ${request.headers.authorization}`);
     response.setHeader('Content-Type', 'application/json');
@@ -33,8 +35,8 @@ async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body =
       return response.end(JSON.stringify(prComments.filter(comment => Date.parse(comment.updated_at ?? '2026-11-17T03:25:00Z') > since)));
     }
     const found = {
-      [`/repos/${repo}/issues/comments/6451172747`]: { id: 6451172747, created_at: createdAt, user: { login: author, type }, body, issue_url: `https://api.github.example/repos/${repo}/issues/2025` },
-      [`/repos/${repo}/issues/2025`]: { number: 2025, ...(pr ? { pull_request: {} } : {}) },
+      [`/repos/${repo}/issues/comments/6451172747`]: { id: 6451172747, created_at: createdAt, user: { login: author, type }, body, issue_url: `https://api.github.example/repos/${repo}/issues/2025`, ...(resolvedCommentHtmlUrl !== null ? { html_url: resolvedCommentHtmlUrl } : {}) },
+      [`/repos/${repo}/issues/2025`]: { number: 2025, ...(pr ? { pull_request: {} } : {}), ...(issueHtmlUrl !== undefined ? { html_url: issueHtmlUrl } : {}) },
       [`/repos/${repo}`]: visibility,
     }[request.url];
     if (!found) response.statusCode = 404;
@@ -45,7 +47,7 @@ async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body =
   const summaryPath = join(temp, 'summary');
   const running = runProcess(process.execPath, [cli, ...(args ?? ['--gate', '--repo', repo, '--comment', '6451172747'])], {
     env: {
-      ...process.env, GITHUB_OUTPUT: outputPath, GITHUB_STEP_SUMMARY: summaryPath,
+      ...process.env, GITHUB_OUTPUT: outputPath, GITHUB_STEP_SUMMARY: summaryPath, GITHUB_SERVER_URL: serverUrl,
       GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: 'fixture-token-not-real', GH_TOKEN: '',
       CODJIFLO_APPROVED_USERS: approved, CODJIFLO_OMP_BIN: '/nonexistent-reviewer', CODJIFLO_AGY_BIN: '/nonexistent-reviewer', CODJIFLO_REDISPATCH_OF: redispatchOf,
     },
@@ -113,7 +115,8 @@ test('gate explains every decision in logs and the Actions summary without start
       if (scenario.fails) await assert.rejects(g.running, /Invalid review command/);
       else assert.equal(await g.running, `${line}\n`);
       assert.equal(await g.output(), `allowed=${allowed}\nprovider=${scenario.provider ?? 'none'}\n${allowed ? 'number=2025\nvisibility=public\nprepare-command=\nsource-submodules=[]\n' : ''}`);
-      assert.equal(await g.summary(), `## Codjiflo gate\n\n<pre>${line}</pre>\n`);
+      const commentUrl = `https://github.example/org/repo/${scenario.pr === false ? 'issues' : 'pull'}/2025#issuecomment-6451172747`;
+      assert.equal(await g.summary(), `## Codjiflo gate\n\n<pre>${line}</pre>\n\n<p>Originating comment: <a href="${commentUrl}">org/repo#2025 (comment 6451172747)</a></p>\n`);
       // Denials never spend the repository lookup. Only an approved author's
       // malformed command is answered on the PR, without echoing the comment.
       assert.equal(g.requests.filter(request => request.startsWith('GET ')).length, allowed ? 3 : 2);
@@ -201,4 +204,50 @@ for (const args of [
     assert.deepEqual(g.requests, []);
     assert.equal(await g.output(), '');
   } finally { await g.close(); }
+});
+
+test('gate summary resolves originating comment URL fallbacks and escapes or rejects unsafe URLs', async t => {
+  const line = (pr = true) => `gate: allowed=${pr} reason=${pr ? 'approved provider=antigravity preset=neon-xhigh mode=incremental' : 'not-a-pr'} author=alice comment=6451172747 pr=${pr ? '#2025' : 'none'}`;
+  const cases = [
+    {
+      name: 'uses issue html_url when comment html_url is omitted',
+      options: { commentHtmlUrl: null, issueHtmlUrl: 'https://ghes.example/org/repo/pull/2025' },
+      expectedHref: 'https://ghes.example/org/repo/pull/2025#issuecomment-6451172747',
+    },
+    {
+      name: 'falls back to GITHUB_SERVER_URL for a PR comment when html_url is absent',
+      options: { commentHtmlUrl: null, serverUrl: 'https://ghes.example/sub/' },
+      expectedHref: 'https://ghes.example/sub/org/repo/pull/2025#issuecomment-6451172747',
+    },
+    {
+      name: 'falls back to github.com for an issue comment when html_url and GITHUB_SERVER_URL are absent',
+      options: { pr: false, commentHtmlUrl: null, serverUrl: '' },
+      expectedHref: 'https://github.com/org/repo/issues/2025#issuecomment-6451172747',
+    },
+    {
+      name: 'rejects non-http(s) and credential-bearing html_url and falls back safely',
+      options: { commentHtmlUrl: 'javascript:alert(1)', issueHtmlUrl: 'https://user:pass@ghes.example/org/repo/pull/2025', serverUrl: 'https://ghes.example' },
+      expectedHref: 'https://ghes.example/org/repo/pull/2025#issuecomment-6451172747',
+    },
+    {
+      name: 'HTML-escapes query parameters in comment html_url',
+      options: { commentHtmlUrl: 'https://github.example/org/repo/pull/2025?a=1&b=2#issuecomment-6451172747' },
+      expectedHref: 'https://github.example/org/repo/pull/2025?a=1&amp;b=2#issuecomment-6451172747',
+    },
+    {
+      name: 'omits the link when no valid http(s) URL is available',
+      options: { commentHtmlUrl: 'javascript:alert(1)', serverUrl: 'javascript:alert(1)' },
+      expectedHref: null,
+    },
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const g = await gate(scenario.options);
+    try {
+      await g.running;
+      const expectedLink = scenario.expectedHref
+        ? `\n<p>Originating comment: <a href="${scenario.expectedHref}">org/repo#2025 (comment 6451172747)</a></p>\n`
+        : '';
+      assert.equal(await g.summary(), `## Codjiflo gate\n\n<pre>${line(scenario.options.pr !== false)}</pre>\n${expectedLink}`);
+    } finally { await g.close(); }
+  });
 });
