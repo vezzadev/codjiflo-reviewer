@@ -11,11 +11,13 @@ import { repositorySettings } from '../src/repositories.mjs';
 const cli = fileURLToPath(new URL('../bin/codjiflo-reviewer.mjs', import.meta.url));
 
 // Loopback GitHub serving the one comment the dispatch inputs point at.
-async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body = '@codjiflo-reviewer review', approved = 'alice', pr = true, visibility = { private: false }, args, redispatchOf = '', prComments = [], createdAt = '2026-11-17T03:20:00Z', lookupStatuses = [], postStatus = 200 } = {}) {
+async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body = '@codjiflo-reviewer review', approved = 'alice', pr = true, visibility = { private: false }, args, redispatchOf = '', prComments = [], createdAt = '2026-11-17T03:20:00Z', lookupStatuses = [], postStatus = 200, commentHtmlUrl } = {}) {
   const temp = await mkdtemp(join(tmpdir(), 'codjiflo-gate-'));
   const requests = [];
   const comments = [];
   const failures = [...lookupStatuses];
+  const defaultHtmlUrl = `https://github.example/${repo}/${pr ? 'pull' : 'issues'}/2025#issuecomment-6451172747`;
+  const resolvedCommentHtmlUrl = commentHtmlUrl === undefined ? defaultHtmlUrl : commentHtmlUrl;
   const server = createServer(async (request, response) => {
     requests.push(`${request.method} ${request.url} ${request.headers.authorization}`);
     response.setHeader('Content-Type', 'application/json');
@@ -33,7 +35,7 @@ async function gate({ repo = 'org/repo', author = 'alice', type = 'User', body =
       return response.end(JSON.stringify(prComments.filter(comment => Date.parse(comment.updated_at ?? '2026-11-17T03:25:00Z') > since)));
     }
     const found = {
-      [`/repos/${repo}/issues/comments/6451172747`]: { id: 6451172747, created_at: createdAt, user: { login: author, type }, body, issue_url: `https://api.github.example/repos/${repo}/issues/2025` },
+      [`/repos/${repo}/issues/comments/6451172747`]: { id: 6451172747, created_at: createdAt, user: { login: author, type }, body, issue_url: `https://api.github.example/repos/${repo}/issues/2025`, ...(resolvedCommentHtmlUrl !== null ? { html_url: resolvedCommentHtmlUrl } : {}) },
       [`/repos/${repo}/issues/2025`]: { number: 2025, ...(pr ? { pull_request: {} } : {}) },
       [`/repos/${repo}`]: visibility,
     }[request.url];
@@ -113,7 +115,8 @@ test('gate explains every decision in logs and the Actions summary without start
       if (scenario.fails) await assert.rejects(g.running, /Invalid review command/);
       else assert.equal(await g.running, `${line}\n`);
       assert.equal(await g.output(), `allowed=${allowed}\nprovider=${scenario.provider ?? 'none'}\n${allowed ? 'number=2025\nvisibility=public\nprepare-command=\nsource-submodules=[]\n' : ''}`);
-      assert.equal(await g.summary(), `## Codjiflo gate\n\n<pre>${line}</pre>\n`);
+      const commentUrl = `https://github.example/org/repo/${scenario.pr === false ? 'issues' : 'pull'}/2025#issuecomment-6451172747`;
+      assert.equal(await g.summary(), `## Codjiflo gate\n\n<pre>${line}</pre>\n\n<p>Originating comment: <a href="${commentUrl}">${commentUrl}</a></p>\n`);
       // Denials never spend the repository lookup. Only an approved author's
       // malformed command is answered on the PR, without echoing the comment.
       assert.equal(g.requests.filter(request => request.startsWith('GET ')).length, allowed ? 3 : 2);
@@ -201,4 +204,20 @@ for (const args of [
     assert.deepEqual(g.requests, []);
     assert.equal(await g.output(), '');
   } finally { await g.close(); }
+});
+
+test('gate summary links only an http(s) comment URL, HTML-escaped', async t => {
+  const line = 'gate: allowed=true reason=approved provider=antigravity preset=neon-xhigh mode=incremental author=alice comment=6451172747 pr=#2025';
+  for (const [name, commentHtmlUrl, expectedHref] of [
+    ['escapes query separators', 'https://github.example/org/repo/pull/2025?a=1&b=2#issuecomment-6451172747', 'https://github.example/org/repo/pull/2025?a=1&amp;b=2#issuecomment-6451172747'],
+    ['omits a non-http(s) URL', 'javascript:alert(1)', null],
+    ['omits a missing URL', null, null],
+  ]) await t.test(name, async () => {
+    const g = await gate({ commentHtmlUrl });
+    try {
+      await g.running;
+      const link = expectedHref ? `\n<p>Originating comment: <a href="${expectedHref}">${expectedHref}</a></p>\n` : '';
+      assert.equal(await g.summary(), `## Codjiflo gate\n\n<pre>${line}</pre>\n${link}`);
+    } finally { await g.close(); }
+  });
 });

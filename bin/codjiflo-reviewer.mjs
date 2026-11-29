@@ -22,6 +22,22 @@ async function newerCommentLookup(github, repo, event) {
   }
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+// GitHub's issue-comment response carries html_url; only http(s) becomes a link.
+function commentUrl(comment) {
+  const raw = comment?.html_url;
+  const url = typeof raw === 'string' && URL.canParse(raw) ? new URL(raw) : null;
+  return url && ['https:', 'http:'].includes(url.protocol) ? url.href : null;
+}
+
 async function reportGate(event, decision, github) {
   const { request, reason } = decision;
   const provider = request ? PRESETS[request.preset].provider : 'none';
@@ -36,7 +52,12 @@ async function reportGate(event, decision, github) {
     outputs.push(`number=${request.number}`, `visibility=${visibility}`, `prepare-command=${settings.prepareCommand}`, `source-submodules=${JSON.stringify(settings.sourceSubmodules)}`);
   }
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `${outputs.join('\n')}\n`);
-  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `## Codjiflo gate\n\n<pre>${line.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</pre>\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    // The URL is its own label: after a rename it names the repository GitHub resolved, not the dispatched input.
+    const url = commentUrl(event.comment);
+    const link = url ? `\n<p>Originating comment: <a href="${escapeHtml(url)}">${escapeHtml(url)}</a></p>\n` : '';
+    await appendFile(process.env.GITHUB_STEP_SUMMARY, `## Codjiflo gate\n\n<pre>${escapeHtml(line)}</pre>\n${link}`);
+  }
 }
 
 try {
