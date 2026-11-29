@@ -31,47 +31,11 @@ function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
-function httpUrl(value) {
-  if (typeof value !== 'string') return null;
-  try {
-    const url = new URL(value);
-    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return null;
-    return url.href;
-  } catch {
-    return null;
-  }
-}
-
-function commentUrl(event, env = process.env) {
-  const direct = httpUrl(event.comment?.html_url);
-  if (direct) return direct;
-  const id = String(event.comment?.id ?? '');
-  if (!/^[1-9]\d*$/.test(id)) return null;
-  const issueUrl = httpUrl(event.issue?.html_url);
-  if (issueUrl) {
-    const url = new URL(issueUrl);
-    url.hash = `issuecomment-${id}`;
-    return url.href;
-  }
-  const repo = event.repository?.full_name;
-  const number = String(event.issue?.number ?? '');
-  if (!repo || !/^[1-9]\d*$/.test(number)) return null;
-  const server = httpUrl((env.GITHUB_SERVER_URL ?? '').trim() || 'https://github.com');
-  if (!server) return null;
-  const parsed = new URL(server);
-  if (parsed.search || parsed.hash) return null;
-  const base = parsed.href.replace(/\/+$/, '');
-  const kind = event.issue?.pull_request ? 'pull' : 'issues';
-  return httpUrl(`${base}/${repo}/${kind}/${number}#issuecomment-${id}`);
-}
-
-function commentLabel(event, url) {
-  const repo = event.repository?.full_name;
-  const number = event.issue?.number;
-  const id = event.comment?.id;
-  if (repo && number && id) return `${repo}#${number} (comment ${id})`;
-  if (id) return `comment ${id}`;
-  return url;
+// GitHub's issue-comment response carries html_url; only http(s) becomes a link.
+function commentUrl(comment) {
+  const raw = comment?.html_url;
+  const url = typeof raw === 'string' && URL.canParse(raw) ? new URL(raw) : null;
+  return url && ['https:', 'http:'].includes(url.protocol) ? url.href : null;
 }
 
 async function reportGate(event, decision, github) {
@@ -89,8 +53,9 @@ async function reportGate(event, decision, github) {
   }
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `${outputs.join('\n')}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) {
-    const url = commentUrl(event);
-    const link = url ? `\n<p>Originating comment: <a href="${escapeHtml(url)}">${escapeHtml(commentLabel(event, url))}</a></p>\n` : '';
+    // The URL is its own label: after a rename it names the repository GitHub resolved, not the dispatched input.
+    const url = commentUrl(event.comment);
+    const link = url ? `\n<p>Originating comment: <a href="${escapeHtml(url)}">${escapeHtml(url)}</a></p>\n` : '';
     await appendFile(process.env.GITHUB_STEP_SUMMARY, `## Codjiflo gate\n\n<pre>${escapeHtml(line)}</pre>\n${link}`);
   }
 }
