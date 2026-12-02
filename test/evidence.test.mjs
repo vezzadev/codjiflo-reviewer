@@ -34,7 +34,7 @@ function assertNestedGitScenarios(tap) {
 test('every preset keeps full and incremental methodology inline with complete navigable evidence', async () => {
   const f = await fixture({ newLine: 'é🙂漢'.repeat(300000) });
   try {
-    for (const [preset, canonical] of [['neon', 'neon-xhigh'], ['neon-medium', 'neon-medium'], ['claude', 'opus-xhigh'], ['opus-medium', 'opus-medium']]) for (const full of [true, false]) {
+    for (const [preset, canonical] of [['gemini', 'neon-xhigh'], ['neon-medium', 'neon-medium'], ['claude', 'opus-xhigh'], ['opus-medium', 'opus-medium']]) for (const full of [true, false]) {
       f.state.reviews = full ? [] : [{ state: 'APPROVED', commit_id: f.previous, body: `<!-- codjiflo-reviewer:v4 ${JSON.stringify({ head: f.previous, base: f.base, preset: canonical, findings: [], kickoffId: 1 })} -->` }];
       await f.run({ full, preset });
       const input = await readFile(f.capture, 'utf8');
@@ -65,7 +65,7 @@ test('every preset keeps full and incremental methodology inline with complete n
 });
 
 test('oversized custom methodology fails closed for every preset before reviewer invocation or publication', async t => {
-  for (const preset of ['neon', 'neon-medium', 'claude', 'opus-medium']) await t.test(preset, async () => {
+  for (const preset of ['gemini', 'neon-medium', 'claude', 'opus-medium']) await t.test(preset, async () => {
     const f = await fixture({ headPrompt: 'Inspect café 🙂 cancellation.\n'.repeat(45000) });
     try {
       await assert.rejects(f.run({ preset, full: true }));
@@ -77,7 +77,7 @@ test('oversized custom methodology fails closed for every preset before reviewer
 });
 
 test('unprocessed large scope returns INCOMPLETE for every preset without publishing a defect verdict', async t => {
-  for (const preset of ['neon', 'neon-medium', 'claude', 'opus-medium']) await t.test(preset, async () => {
+  for (const preset of ['gemini', 'neon-medium', 'claude', 'opus-medium']) await t.test(preset, async () => {
     const f = await fixture({ newLine: 'x'.repeat(600000) });
     try {
       await assert.rejects(f.run({ preset, mode: 'incomplete-input', full: true }));
@@ -696,11 +696,11 @@ test('unbounded inventory records and inconsistent scope indices fail closed', a
 });
 
 test('invalid, missing, failed, aborted or truncated completion cannot publish valid-looking results', async t => {
-  for (const preset of ['neon', 'neon-medium', 'claude', 'opus-medium']) for (const mode of [
+  for (const preset of ['gemini', 'neon-medium', 'claude', 'opus-medium']) for (const mode of [
     'malformed', 'missing-result', 'duplicate-result', 'missing-tool-end', 'mismatched-tool-end',
     'error-result', 'fatal-error', 'fatal-exit', 'missing-completion', 'aborted', 'length', 'truncated',
   ]) {
-    if (preset.startsWith('neon') && ['missing-tool-end', 'mismatched-tool-end'].includes(mode)) continue;
+    if ((preset === 'gemini' || preset.startsWith('neon')) && ['missing-tool-end', 'mismatched-tool-end'].includes(mode)) continue;
     await t.test(`${preset}: ${mode}`, async () => {
       const f = await fixture();
       try {

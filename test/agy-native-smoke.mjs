@@ -9,7 +9,7 @@ import { fixture } from './fixture.mjs';
 // Opt-in: consumes real Antigravity CLI quota and the runner user's signed-in
 // Google account. GitHub publication is real HTTP to the fixture loopback only.
 const preset = normalizePreset(process.argv[2] || 'neon-medium');
-assert.ok(preset && PRESETS[preset]?.runner === 'agy', 'Choose an Antigravity preset (neon-xhigh, neon-medium, or neon)');
+assert.ok(preset && PRESETS[preset]?.runner === 'agy', 'Choose an Antigravity preset (neon-xhigh, neon-medium, or gemini)');
 const proof = await mkdtemp(join(tmpdir(), 'codjiflo-agy-native-proof-'));
 const source = join(proof, 'source-proof.mjs');
 const nonce = randomUUID();

@@ -229,7 +229,7 @@ test('Claude structured stream produces native approval', async () => {
 });
 
 test('repository prompt replaces the default methodology with PR-head UTF-8 or empty text for every preset', async t => {
-  for (const preset of ['neon', 'neon-medium', 'claude', 'opus-medium']) for (const instructions of ['Check résumé parsing and preserve café identifiers.\nFocus on concurrency.', '']) await t.test(`${preset}: ${instructions === '' ? 'empty' : 'UTF-8'}`, async () => {
+  for (const preset of ['gemini', 'neon-medium', 'claude', 'opus-medium']) for (const instructions of ['Check résumé parsing and preserve café identifiers.\nFocus on concurrency.', '']) await t.test(`${preset}: ${instructions === '' ? 'empty' : 'UTF-8'}`, async () => {
     const f = await fixture({ basePrompt: 'Old base instructions.', headPrompt: instructions });
     try {
       // Neither the base revision nor uncommitted content in the clone source may win.
@@ -244,7 +244,7 @@ test('repository prompt replaces the default methodology with PR-head UTF-8 or e
       assert.ok(section.includes(`--- BEGIN REPOSITORY REVIEW INSTRUCTIONS ---\n${instructions}\n--- END REPOSITORY REVIEW INSTRUCTIONS ---`));
       for (const defaultText of ['e-code-review', 'independent angles', 'Target at least', 'Cap final findings', 'Conventions:', 'Do not run a verifier', 'do NOT spawn subagents', 'ReportFindings']) assert.ok(!captured.includes(defaultText), defaultText);
       assert.match(captured, /Review only; never edit repository files or publish to GitHub/);
-      assert.match(captured, preset.startsWith('neon') ? /enforced verdict, summary, findings and resolutions schema/ : /final_review/);
+      assert.match(captured, (preset === 'gemini' || preset.startsWith('neon')) ? /enforced verdict, summary, findings and resolutions schema/ : /final_review/);
       assert.ok(captured.includes(`PR head ${f.head}`));
       assert.equal(verdicts(f)[0].body.event, 'APPROVE');
     } finally { await f.close(); }
@@ -306,7 +306,7 @@ test('missing repository prompt preserves the default prompt, including after de
 
 test('repository prompt rejects non-regular Git paths before provider launch or disclosure', async t => {
   for (const headPromptType of ['directory', 'symlink', 'parent-symlink', 'ancestor-symlink', 'submodule']) {
-    for (const preset of ['neon', 'neon-medium', 'claude', 'opus-medium']) await t.test(`${headPromptType}: ${preset}`, async () => {
+    for (const preset of ['gemini', 'neon-medium', 'claude', 'opus-medium']) await t.test(`${headPromptType}: ${preset}`, async () => {
       // Symlink targets are readable host files outside the repository, not dangling links.
       const f = await fixture({ headPromptType });
       try {
@@ -432,7 +432,7 @@ test('legacy approvals cannot reuse an unchanged preexisting repository prompt',
 
 
 test('local aliases and mixed-case canonical names retain canonical publication and baseline scope', async t => {
-  for (const [input, preset] of [['NEON', 'neon-xhigh'], ['NeOn-XhIgH', 'neon-xhigh'], ['NEON-MEDIUM', 'neon-medium'], ['CLAUDE', 'opus-xhigh'], ['OpUs-XhIgH', 'opus-xhigh'], ['OPUS-MEDIUM', 'opus-medium']]) await t.test(input, async () => {
+  for (const [input, preset] of [['GEMINI', 'neon-xhigh'], ['NeOn-XhIgH', 'neon-xhigh'], ['NEON-MEDIUM', 'neon-medium'], ['CLAUDE', 'opus-xhigh'], ['OpUs-XhIgH', 'opus-xhigh'], ['OPUS-MEDIUM', 'opus-medium']]) await t.test(input, async () => {
     const f = await fixture();
     try {
       f.state.reviews = [{ user: { type: 'Bot' }, state: 'APPROVED', commit_id: f.previous, body: `<!-- codjiflo-reviewer:v4 ${JSON.stringify({ head: f.previous, base: f.base, preset, findings: [], kickoffId: 1 })} -->` }];

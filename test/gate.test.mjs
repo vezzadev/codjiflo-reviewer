@@ -77,7 +77,7 @@ test('gate authorizes only the fetched comment author against the allowlist', as
 test('gate explains every decision in logs and the Actions summary without starting review work', async t => {
   const cases = [
     { name: 'default review command uses neon-xhigh', body: '@codjiflo-reviewer review', allowed: true, reason: 'approved', provider: 'antigravity', preset: 'neon-xhigh', mode: 'incremental' },
-    { name: 'Neon alias full command', body: 'Please @codjiflo neon full', allowed: true, reason: 'approved', provider: 'antigravity', preset: 'neon-xhigh', mode: 'full' },
+    { name: 'Gemini alias full command', body: 'Please @codjiflo gemini full', allowed: true, reason: 'approved', provider: 'antigravity', preset: 'neon-xhigh', mode: 'full' },
     { name: 'Neon medium command', body: '@codjiflo neon-medium', allowed: true, reason: 'approved', provider: 'antigravity', preset: 'neon-medium', mode: 'incremental' },
     { name: 'embedded command', body: 'Owner authorized option (A). @codjiflo opus-medium', allowed: true, reason: 'approved', provider: 'anthropic', preset: 'opus-medium', mode: 'incremental' },
     { name: 'Claude full command', body: 'Please @codjiflo claude full', allowed: true, reason: 'approved', provider: 'anthropic', preset: 'opus-xhigh', mode: 'full' },
@@ -121,7 +121,7 @@ test('gate explains every decision in logs and the Actions summary without start
       // malformed command is answered on the PR, without echoing the comment.
       assert.equal(g.requests.filter(request => request.startsWith('GET ')).length, allowed ? 3 : 2);
       assert.ok(g.requests.every(request => request.endsWith(' Bearer fixture-token-not-real')));
-      assert.deepEqual(g.comments, scenario.fails ? ['Codjiflo Reviewer did not start: invalid review command. Use `@codjiflo review [neon-xhigh|neon-medium|neon|opus-xhigh|opus-medium|claude] [full|incremental]` or `@codjiflo <preset> [full|incremental]`.'] : []);
+      assert.deepEqual(g.comments, scenario.fails ? ['Codjiflo Reviewer did not start: invalid review command. Use `@codjiflo review [neon-xhigh|neon-medium|gemini|opus-xhigh|opus-medium|claude] [full|incremental]` or `@codjiflo <preset> [full|incremental]`.'] : []);
     } finally { await g.close(); }
   });
 });

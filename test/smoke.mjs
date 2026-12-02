@@ -6,7 +6,7 @@ import { fixture } from './fixture.mjs';
 
 // No remote writes, credentials or real provider account required. This launches
 // the actual entry point, git checkout/fetch, native-fetch HTTP client and both reviewer adapters.
-for (const [preset, canonical, runner] of [['neon', 'neon-xhigh', 'agy'], ['neon-medium', 'neon-medium', 'agy'], ['claude', 'opus-xhigh', 'omp'], ['opus-medium', 'opus-medium', 'omp']]) {
+for (const [preset, canonical, runner] of [['gemini', 'neon-xhigh', 'agy'], ['neon-medium', 'neon-medium', 'agy'], ['claude', 'opus-xhigh', 'omp'], ['opus-medium', 'opus-medium', 'omp']]) {
  for (const headPrompt of [undefined, 'Review café parsing and résumé handling.\nCheck cancellation paths.', '']) {
   const f = await fixture({ headPrompt });
   try {

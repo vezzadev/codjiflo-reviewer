@@ -11,15 +11,15 @@ Comment on an open PR:
 @codjiflo-reviewer review
 @codjiflo-reviewer review neon-xhigh full
 @codjiflo-reviewer review neon-medium
-@codjiflo-reviewer review neon full
-@codjiflo neon
-@codjiflo neon full
+@codjiflo-reviewer review gemini full
+@codjiflo gemini
+@codjiflo gemini full
 @codjiflo neon-medium incremental
 @codjiflo claude
 @codjiflo opus-medium incremental
 ```
 
-`@codjiflo` and `@codjiflo-reviewer` are both accepted. An explicit command mention may appear after ordinary prose (for example, `Owner authorized option (A). @codjiflo neon`), but the command and all its options must stay on the same line. Use `@codjiflo review [preset] [full|incremental]` or the shorthand `@codjiflo <preset> [full|incremental]`. Explicit `review` defaults to `neon-xhigh` when no preset is supplied; shorthand requires a known canonical preset or alias immediately after the mention. Commands, presets, aliases, and modes are case-insensitive. After `review`, options are optional and order-independent; both forms allow at most one preset and one mode, and duplicate arguments are rejected. Only newly created issue comments trigger work; editing an existing comment does not.
+`@codjiflo` and `@codjiflo-reviewer` are both accepted. An explicit command mention may appear after ordinary prose (for example, `Owner authorized option (A). @codjiflo gemini`), but the command and all its options must stay on the same line. Use `@codjiflo review [preset] [full|incremental]` or the shorthand `@codjiflo <preset> [full|incremental]`. Explicit `review` defaults to `neon-xhigh` when no preset is supplied; shorthand requires a known canonical preset or alias immediately after the mention. Commands, presets, aliases, and modes are case-insensitive. After `review`, options are optional and order-independent; both forms allow at most one preset and one mode, and duplicate arguments are rejected. Only newly created issue comments trigger work; editing an existing comment does not.
 
 Bare mentions, casual mentions such as `Thanks @codjiflo for reviewing`, `Could @codjiflo review this?`, or `Thanks @codjiflo claude did great`, unknown shorthand profiles, and commands inside Markdown blockquotes, fenced or indented code blocks, or inline code do not trigger a review. A mention after ordinary prose triggers only if the rest of its line matches the complete command syntax and ends the paragraph: put a blank line before any following prose. A soft line break does not finish an after-prose command, so wrapping `Thanks to @codjiflo claude` onto a following `for the review` line remains inert. An earlier casual mention does not hide a valid standalone command on a later line. A standalone command (the mention starts its line, optionally preceded by whitespace) beginning with `review` or a known profile rejects unknown or duplicate options rather than ignoring them. Inline code before a mention still counts as a nonempty prefix, so `` `x` @codjiflo review turbo `` is ignored rather than reported as an invalid standalone command. For example, `@codjiflo turbo` is ignored, while standalone `@codjiflo review turbo` and `@codjiflo claude turbo` are invalid. Both forms require the same approved original comment author; bot-authored comments never trigger reviews.
 
@@ -27,14 +27,14 @@ Bare mentions, casual mentions such as `Thanks @codjiflo for reviewing`, `Could 
 
 | Preset | Backend / model default | Model effort | Default e-code-review recipe |
 | --- | --- | --- | --- |
-| `neon-xhigh` (default; alias `neon`) | Antigravity CLI (`agy`) `gemini-4-neon` | high | xhigh |
+| `neon-xhigh` (default; alias `gemini`) | Antigravity CLI (`agy`) `gemini-4-neon` | high | xhigh |
 | `neon-medium` | Antigravity CLI (`agy`) `gemini-4-neon` | medium | high |
 | `opus-xhigh` (alias `claude`) | OMP `anthropic/claude-opus-5-5` | high | xhigh |
 | `opus-medium` | OMP `anthropic/claude-opus-5-5` | medium | high |
 
 Preset names and aliases are case-insensitive in mentions and local `--preset` arguments. Aliases resolve to their canonical preset before kickoff, review publication, and baseline selection; they do not add extra presets. An alias and its canonical name still count as two preset arguments and are rejected together in a mention. `opus-high` has been replaced by `opus-xhigh`; the old name is no longer accepted. Historical reviews marked with another preset do not match the new preset, so the next review falls back to full scope while still reconciling the outstanding findings ledger.
 
-`CODJIFLO_NEON_MODEL` overrides the Antigravity base model slug for `neon-*` presets (without provider prefix or effort suffix, for example `gemini-4-neon` or `gemini-4-carbon`; the preset supplies `--effort`). `CODJIFLO_OPUS_MODEL` overrides the OMP model ID for `opus-*` presets and must be fully provider-qualified as `anthropic/…`. Configure a model available through your normal `agy` or `omp` installation; there is no Codjiflo cross-provider fallback. The `neon` and `claude` names are command aliases, not executable selections.
+`CODJIFLO_NEON_MODEL` overrides the Antigravity base model slug for `neon-*` presets (without provider prefix or effort suffix, for example `gemini-4-neon` or `gemini-4-carbon`; the preset supplies `--effort`). `CODJIFLO_OPUS_MODEL` overrides the OMP model ID for `opus-*` presets and must be fully provider-qualified as `anthropic/…`. Configure a model available through your normal `agy` or `omp` installation; there is no Codjiflo cross-provider fallback. The `gemini` and `claude` names are command aliases, not executable selections.
 
 When `.codjiflo/code-review/PROMPT.md` is absent, the default high and xhigh methodology uses eight/ten sequential independent angles (no subagent fanout), deduplication without verification, severity ordering, a gap sweep for xhigh, and caps of ten/fifteen new findings. Outstanding findings from earlier rounds are reassessed separately and do not consume that cap. These instructions are adapted from the e-code-review skill and embedded in the reviewer; no skill installation is required on the runner. Structured JSON/native GitHub reviews replace ReportFindings. See `src/prompt.mjs` for the complete instructions.
 
@@ -188,7 +188,7 @@ node bin/codjiflo-reviewer.mjs --repo owner/repo --pr 123 --requester your-login
 | `--repo owner/repo --comment ID` | Workflow path: re-reads the comment, authorizes its author, and reviews as that comment requests |
 | `--repo owner/repo --comment ID --gate` | Authorization/command check only; logs its decision and writes an Actions summary, sets `allowed` and `provider` in `GITHUB_OUTPUT`, plus `number`, `visibility`, `prepare-command`, and `source-submodules` for accepted requests; read-only API calls, no provider calls |
 | `--repo owner/repo --pr N --requester login` | Trusted local invocation, default `neon-xhigh` incremental; still requires allowlist |
-| `--preset PRESET` | Select one of the four canonical presets (`neon-xhigh`, `neon-medium`, `opus-xhigh`, `opus-medium`) or aliases (`neon`, `claude`) |
+| `--preset PRESET` | Select one of the four canonical presets (`neon-xhigh`, `neon-medium`, `opus-xhigh`, `opus-medium`) or aliases (`gemini`, `claude`) |
 | `--full` | Full review in local invocation |
 | `--output FILE` | Retain the validated publication payload outside temporary review worktrees |
 | `--publish FILE` | Reconcile/retry a retained review without invoking the reviewer CLI |
