@@ -1,5 +1,5 @@
 export const DEFAULT_PRESET = 'neon-xhigh';
-export const COMMAND_SYNTAX = ['@codjiflo review [neon-xhigh|neon-medium|neon|opus-xhigh|opus-medium|claude] [full|incremental]', '@codjiflo <preset> [full|incremental]'];
+export const COMMAND_SYNTAX = ['@codjiflo review [neon-xhigh|neon-medium|gemini|opus-xhigh|opus-medium|claude] [full|incremental]', '@codjiflo <preset> [full|incremental]'];
 export const PRESETS = {
   'neon-xhigh': { provider: 'antigravity', runner: 'agy', model: 'gemini-4-neon', effort: 'high', level: 'xhigh' },
   'neon-medium': { provider: 'antigravity', runner: 'agy', model: 'gemini-4-neon', effort: 'medium', level: 'high' },
@@ -9,7 +9,7 @@ export const PRESETS = {
 
 export function normalizePreset(value) {
   const name = value.toLowerCase();
-  if (name === 'neon') return 'neon-xhigh';
+  if (name === 'gemini') return 'neon-xhigh';
   if (name === 'claude') return 'opus-xhigh';
   return Object.hasOwn(PRESETS, name) ? name : null;
 }

@@ -68,7 +68,7 @@ try {
     publish: { type: 'string' }, output: { type: 'string' },
   } });
   if (values.help) {
-    console.log('Usage: node bin/codjiflo-reviewer.mjs\nMention mode: --repo owner/repo --comment ID [--gate] [--output FILE] (authorizes the comment author against CODJIFLO_APPROVED_USERS)\nLocal mode: --repo owner/repo --pr N --requester login [--preset neon-xhigh|neon-medium|neon|opus-xhigh|opus-medium|claude] [--full] [--output FILE]\nPublication-only recovery: --publish FILE');
+    console.log('Usage: node bin/codjiflo-reviewer.mjs\nMention mode: --repo owner/repo --comment ID [--gate] [--output FILE] (authorizes the comment author against CODJIFLO_APPROVED_USERS)\nLocal mode: --repo owner/repo --pr N --requester login [--preset neon-xhigh|neon-medium|gemini|opus-xhigh|opus-medium|claude] [--full] [--output FILE]\nPublication-only recovery: --publish FILE');
   } else if (values.publish) {
     if (values.gate || values.repo || values.pr || values.requester || values.comment || values.full || values.output) throw new Error('--publish cannot be combined with review options');
     const envelope = JSON.parse(await readFile(values.publish, 'utf8'));
