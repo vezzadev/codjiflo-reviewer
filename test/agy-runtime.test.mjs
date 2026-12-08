@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { runReviewer, parseAgyReview, AGY_REVIEW_SETTINGS } from '../src/runner.mjs';
+import { runReviewer, parseAgyReview, AGY_REVIEW_SETTINGS, HINDSIGHT_DISABLED_CONFIG } from '../src/runner.mjs';
 import { PRESETS, presetRunner } from '../src/commands.mjs';
 import { reviewInput } from '../src/evidence.mjs';
 import { envSecrets } from '../src/redaction.mjs';
@@ -38,6 +38,7 @@ const args = process.argv.slice(2);
 const names = ${JSON.stringify(runtimeNames)};
 const settingsPath = args[args.indexOf('--settings') + 1];
 const schemaPath = args[args.indexOf('--json-schema') + 1];
+const hindsightConfigPath = process.env.HINDSIGHT_CONFIG;
 const addDirs = [];
 for (let i = 0; i < args.length; i++) if (args[i] === '--add-dir') addDirs.push(args[i + 1]);
 await writeFile(process.env.CAPTURE, JSON.stringify({
@@ -46,8 +47,10 @@ await writeFile(process.env.CAPTURE, JSON.stringify({
   settingsMode: (await stat(settingsPath)).mode & 511,
   schema: JSON.parse(await readFile(schemaPath, 'utf8')),
   schemaMode: (await stat(schemaPath)).mode & 511,
+  hindsightConfig: JSON.parse(await readFile(hindsightConfigPath, 'utf8')),
+  hindsightConfigMode: (await stat(hindsightConfigPath)).mode & 511,
   addDirs,
-  env: Object.fromEntries([...names, 'HOME'].map(name => [name, process.env[name]])),
+  env: Object.fromEntries([...names, 'HOME', 'HINDSIGHT_DISABLED', 'HINDSIGHT_CONFIG', 'HINDSIGHT_API_TOKEN', 'HINDSIGHT_API_URL'].map(name => [name, process.env[name]])),
   cwd: process.cwd(),
 }));
 for (const name of names) await writeFile(join(process.env[name], 'runtime-lock'), 'private');
@@ -71,7 +74,18 @@ if (process.env.MODE === 'missing-completion') stream.pop();
 console.log(stream.map(event => JSON.stringify(event)).join('\\n'));
 `);
   await chmod(cli, 0o755);
-  const env = { ...process.env, HOME: home, CODJIFLO_AGY_BIN: cli, CAPTURE: capture, MODE: mode, ...Object.fromEntries(runtimeNames.map(name => [name, '/host/runtime-must-not-be-used'])) };
+  const env = {
+    ...process.env,
+    HOME: home,
+    CODJIFLO_AGY_BIN: cli,
+    CAPTURE: capture,
+    MODE: mode,
+    HINDSIGHT_DISABLED: 'false',
+    HINDSIGHT_CONFIG: '/host/hindsight-must-not-be-used.json',
+    HINDSIGHT_API_TOKEN: 'host-hindsight-token',
+    HINDSIGHT_API_URL: 'https://hindsight.invalid',
+    ...Object.fromEntries(runtimeNames.map(name => [name, '/host/runtime-must-not-be-used'])),
+  };
   return { temp, cwd, home, capture, env, run: (preset = PRESETS['neon-xhigh'], prompt = 'Review completely or submit INCOMPLETE.', extra = {}) => runReviewer({ preset, prompt, cwd, temp, env, ...extra }) };
 }
 
@@ -99,9 +113,16 @@ for (const name of ['neon-xhigh', 'neon-medium']) test(`Antigravity ${name} uses
     assert.equal(capture.settingsMode, 0o600);
     assert.deepEqual(capture.schema, schema);
     assert.equal(capture.schemaMode, 0o600);
+    assert.deepEqual(capture.hindsightConfig, HINDSIGHT_DISABLED_CONFIG);
+    assert.equal(capture.hindsightConfigMode, 0o600);
+    assert.equal(capture.env.HINDSIGHT_DISABLED, 'true');
+    assert.equal(dirname(capture.env.HINDSIGHT_CONFIG), scratch);
+    assert.equal(capture.env.HINDSIGHT_API_TOKEN, undefined);
+    assert.equal(capture.env.HINDSIGHT_API_URL, undefined);
     assert.equal(capture.env.HOME, f.home);
     for (const key of runtimeNames) assert.ok(capture.env[key].startsWith(workScratch + sep));
     await assert.rejects(readFile(join(capture.env.UV_CACHE_DIR, 'runtime-lock')), { code: 'ENOENT' });
+    await assert.rejects(readFile(capture.env.HINDSIGHT_CONFIG), { code: 'ENOENT' });
     // Conversation artifacts from both init/result and step_update are cleaned up.
     const agyRoot = join(f.home, '.gemini', 'antigravity-cli');
     for (const id of [conversationId, stepOnlyConversationId]) {
