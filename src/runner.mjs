@@ -134,6 +134,8 @@ export function parseAgyReview(stdout) {
   return result.structured_output;
 }
 
+export const HINDSIGHT_DISABLED_CONFIG = { disabled: true };
+
 export const AGY_REVIEW_SETTINGS = {
   agentMode: 'auto',
   enableTerminalSandbox: true,
@@ -251,6 +253,18 @@ function runtimeScratchEnv(base) {
   };
 }
 
+function reviewerEnv(env, runtimeEnv, hindsightConfigPath) {
+  const inherited = Object.fromEntries(
+    Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith('HINDSIGHT_')),
+  );
+  return {
+    ...inherited,
+    ...runtimeEnv,
+    HINDSIGHT_DISABLED: 'true',
+    HINDSIGHT_CONFIG: hindsightConfigPath,
+  };
+}
+
 function failureStatus(error) {
   return error.termination === 'timeout' ? 'timed out'
     : error.termination === 'exit' ? `failed (exit ${error.exitCode})`
@@ -281,9 +295,11 @@ async function runAgyReviewer({ preset, prompt, evidenceDir, cwd, parent, env, l
     await Promise.all([...new Set(Object.values(runtimeEnv))].map(directory => mkdir(directory, { mode: 0o700 })));
     const schemaPath = join(scratch, 'schema.json');
     const settingsPath = join(scratch, 'settings.json');
+    const hindsightConfigPath = join(scratch, 'hindsight.json');
     await Promise.all([
       writeFile(schemaPath, JSON.stringify(schema), { mode: 0o600 }),
       writeFile(settingsPath, JSON.stringify(AGY_REVIEW_SETTINGS), { mode: 0o600 }),
+      writeFile(hindsightConfigPath, JSON.stringify(HINDSIGHT_DISABLED_CONFIG), { mode: 0o600 }),
     ]);
     const input = `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
     // Do not override HOME or copy credentials: agy owns its signed-in Google
@@ -295,7 +311,7 @@ async function runAgyReviewer({ preset, prompt, evidenceDir, cwd, parent, env, l
       '--disable-slash-commands', '--sandbox', '--print-timeout', '45m',
       '--add-dir', workScratch,
       ...(verifiedEvidence ? ['--add-dir', verifiedEvidence] : []),
-    ], { cwd, env: { ...env, ...runtimeEnv }, input, stream: true,
+    ], { cwd, env: reviewerEnv(env, runtimeEnv, hindsightConfigPath), input, stream: true,
       streamOutput: { stdout: chunk => transcript?.write(chunk), stderr: chunk => err.write(chunk) }, timeoutMs: 45 * 60 * 1000 });
   } catch (error) {
     stdout = error.stdout ?? stdout;
@@ -343,7 +359,11 @@ export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env 
   try {
     await Promise.all([...new Set(Object.values(runtimeEnv))].map(directory => mkdir(directory, { mode: 0o700 })));
     const config = join(scratch, 'config.json');
-    await writeFile(config, JSON.stringify(OMP_REVIEW_CONFIG), { mode: 0o600 });
+    const hindsightConfigPath = join(scratch, 'hindsight.json');
+    await Promise.all([
+      writeFile(config, JSON.stringify(OMP_REVIEW_CONFIG), { mode: 0o600 }),
+      writeFile(hindsightConfigPath, JSON.stringify(HINDSIGHT_DISABLED_CONFIG), { mode: 0o600 }),
+    ]);
     // Do not override HOME/OMP data directories or copy credentials: OMP owns
     // shared refresh persistence, usage-aware account selection and retries.
     stdout = await runProcess(env.CODJIFLO_OMP_BIN || 'omp', [
@@ -351,7 +371,7 @@ export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env 
       '--no-extensions', '--no-skills', '--no-rules', '--tools', 'read,grep,glob,find,bash',
       '--model', model, '--thinking', preset.effort, '--max-time', '45m',
       '--config', config, '--extension', fileURLToPath(new URL('./omp-review-extension.mjs', import.meta.url)),
-    ], { cwd, env: { ...env, ...runtimeEnv }, input: prompt, stream: true,
+    ], { cwd, env: reviewerEnv(env, runtimeEnv, hindsightConfigPath), input: prompt, stream: true,
       streamOutput: { stdout: chunk => transcript?.write(chunk), stderr: chunk => err.write(chunk) }, timeoutMs: 45 * 60 * 1000 });
   } catch (error) {
     const diagnostic = ompDiagnostics(error.stdout, out.redact);

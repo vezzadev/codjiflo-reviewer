@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { runReviewer, parseOmpReview, OMP_REVIEW_CONFIG } from '../src/runner.mjs';
+import { runReviewer, parseOmpReview, OMP_REVIEW_CONFIG, HINDSIGHT_DISABLED_CONFIG } from '../src/runner.mjs';
 import { PRESETS } from '../src/commands.mjs';
 import { validateResult } from '../src/review.mjs';
 import reviewExtension, { REVIEW_TOOLS } from '../src/omp-review-extension.mjs';
@@ -37,7 +37,16 @@ let input = ''; for await (const chunk of process.stdin) input += chunk;
 const args = process.argv.slice(2);
 const names = ${JSON.stringify(runtimeNames)};
 const configPath = args[args.indexOf('--config') + 1];
-await writeFile(process.env.CAPTURE, JSON.stringify({ args, input, config: JSON.parse(await readFile(configPath, 'utf8')), configMode: (await stat(configPath)).mode & 511, env: Object.fromEntries([...names, 'HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR'].map(name => [name, process.env[name]])), cwd: process.cwd() }));
+const hindsightConfigPath = process.env.HINDSIGHT_CONFIG;
+await writeFile(process.env.CAPTURE, JSON.stringify({
+  args, input,
+  config: JSON.parse(await readFile(configPath, 'utf8')),
+  configMode: (await stat(configPath)).mode & 511,
+  hindsightConfig: JSON.parse(await readFile(hindsightConfigPath, 'utf8')),
+  hindsightConfigMode: (await stat(hindsightConfigPath)).mode & 511,
+  env: Object.fromEntries([...names, 'HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR', 'HINDSIGHT_DISABLED', 'HINDSIGHT_CONFIG', 'HINDSIGHT_API_TOKEN', 'HINDSIGHT_API_URL'].map(name => [name, process.env[name]])),
+  cwd: process.cwd(),
+}));
 for (const name of names) await writeFile(join(process.env[name], 'runtime-lock'), 'private');
 if (process.env.MODE === 'exit') process.exit(7);
 const events = ${JSON.stringify(events())};
@@ -45,7 +54,17 @@ if (process.env.MODE === 'missing-completion') events.pop();
 console.log(events.map(event => JSON.stringify(event)).join('\\n'));
 `);
   await chmod(cli, 0o755);
-  const env = { ...process.env, CODJIFLO_OMP_BIN: cli, CAPTURE: capture, MODE: mode, ...Object.fromEntries(runtimeNames.map(name => [name, '/host/runtime-must-not-be-used'])) };
+  const env = {
+    ...process.env,
+    CODJIFLO_OMP_BIN: cli,
+    CAPTURE: capture,
+    MODE: mode,
+    HINDSIGHT_DISABLED: 'false',
+    HINDSIGHT_CONFIG: '/host/hindsight-must-not-be-used.json',
+    HINDSIGHT_API_TOKEN: 'host-hindsight-token',
+    HINDSIGHT_API_URL: 'https://hindsight.invalid',
+    ...Object.fromEntries(runtimeNames.map(name => [name, '/host/runtime-must-not-be-used'])),
+  };
   return { temp, cwd, capture, env, run: (preset = PRESETS['opus-xhigh']) => runReviewer({ preset, prompt: 'Review completely or submit INCOMPLETE.', cwd, temp, env }) };
 }
 
@@ -66,11 +85,18 @@ for (const name of Object.keys(PRESETS).filter(name => PRESETS[name].runner === 
     assert.ok(!capture.args.includes('--output-last-message'));
     assert.deepEqual(capture.config, OMP_REVIEW_CONFIG);
     assert.equal(capture.configMode, 0o600);
+    assert.deepEqual(capture.hindsightConfig, HINDSIGHT_DISABLED_CONFIG);
+    assert.equal(capture.hindsightConfigMode, 0o600);
+    assert.equal(capture.env.HINDSIGHT_DISABLED, 'true');
+    assert.equal(capture.env.HINDSIGHT_API_TOKEN, undefined);
+    assert.equal(capture.env.HINDSIGHT_API_URL, undefined);
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR']) assert.equal(capture.env[key], f.env[key]);
     const scratch = dirname(capture.env.TMPDIR);
     assert.ok(scratch.startsWith((await realpath(f.temp)) + sep));
+    assert.equal(dirname(capture.env.HINDSIGHT_CONFIG), scratch);
     for (const key of runtimeNames) assert.ok(capture.env[key].startsWith(scratch + sep));
     await assert.rejects(readFile(join(capture.env.UV_CACHE_DIR, 'runtime-lock')), { code: 'ENOENT' });
+    await assert.rejects(readFile(capture.env.HINDSIGHT_CONFIG), { code: 'ENOENT' });
     await f.run(PRESETS[name]);
     const next = JSON.parse(await readFile(f.capture, 'utf8'));
     assert.notEqual(next.env.TMPDIR, capture.env.TMPDIR);
