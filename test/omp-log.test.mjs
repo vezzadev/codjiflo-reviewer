@@ -19,7 +19,7 @@ const session = [
   { type: 'tool_execution_start', toolName: 'bash', toolCallId: 't1', intent: 'Listing files', args: { command: 'ls -la' } },
   { type: 'tool_execution_update', toolName: 'bash', toolCallId: 't1', partialResult: { content: [{ type: 'text', text: 'PARTIAL-NOISE' }] } },
   { type: 'tool_execution_end', toolName: 'bash', toolCallId: 't1', isError: false, result: { content: [{ type: 'text', text: 'a.js\nb.js\n' }] } },
-  { type: 'tool_execution_start', toolName: 'final_review', toolCallId: 't2', args: { verdict: 'REQUEST_CHANGES', summary: 'One defect.', findings: [{ path: 'a.js', line: 3, priority: 'P1', disposition: 'blocking', title: 'Off by one' }], resolutions: [] } },
+  { type: 'tool_execution_start', toolName: 'final_review', toolCallId: 't2', args: { verdict: 'REQUEST_CHANGES', summary: 'One defect.', findings: [{ path: 'a.js', line: 3, priority: 'P1', disposition: 'blocking', title: 'Off by one' }], resolutions: {} } },
   { type: 'agent_end', messages: [{ role: 'assistant', stopReason: 'stop', usage: { input: 5, output: 7, cacheRead: 11, cacheWrite: 13, cost: { total: 0.125 } } }] },
 ];
 
@@ -134,4 +134,23 @@ test('long tool output is truncated with the omitted amount', () => {
   assert.match(output, /line 39\n {2}│ … \(\+6 lines\)\n$/);
   const long = render([{ type: 'tool_execution_end', toolName: 'read', toolCallId: 't1', isError: false, result: { content: [{ type: 'text', text: 'x'.repeat(450) }] } }]);
   assert.match(long, /x{400}… \(\+50 chars\)\n$/);
+});
+
+test('final_review renders resolutions with redaction and workflow-command guarding', () => {
+  const secret = 'omp-res-secret';
+  let output = '';
+  const formatter = ompLogFormatter(text => { output += text; }, [secret]);
+  formatter.write(JSON.stringify({
+    type: 'tool_execution_start', toolName: 'final_review', toolCallId: 't2',
+    args: {
+      verdict: 'APPROVE', summary: 'Resolved.', findings: [],
+      resolutions: { '10000000-0000-4000-8000-000000000001': { status: 'resolved', reason: `Checked ${secret}\n::error::bad ##[warning]x` } },
+    },
+  }) + '\n');
+  formatter.end();
+  assert.match(output, /▶ final_review APPROVE \(0 findings, 1 resolutions\)/);
+  assert.match(output, /resolution 10000000-0000-4000-8000-000000000001 resolved Checked \[REDACTED\]/);
+  assert.equal(output.includes(secret), false);
+  assert.equal(output.includes('##['), false);
+  assert.equal(output.split(/[\r\n\u0085\u2028\u2029]/).filter(line => line.trimStart().startsWith('::')).length, 0);
 });

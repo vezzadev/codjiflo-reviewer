@@ -21,7 +21,7 @@ const session = [
   { event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls -la' }, output: 'a.js\nb.js\n' } } },
   { event: 'step_update', step_update: { step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: 'a.js' }, output: '1 lines' } } },
   { event: 'step_update', step_update: { step_index: 4, state: 'DONE', step_type: 'finish' } },
-  { event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS', num_turns: 1, structured_output: { verdict: 'REQUEST_CHANGES', summary: 'One defect.', findings: [{ path: 'a.js', line: 3, priority: 'P1', disposition: 'blocking', title: 'Off by one' }], resolutions: [] }, usage: { input_tokens: 5, output_tokens: 7, thinking_tokens: 3, cache_read_tokens: 11 } } },
+  { event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS', num_turns: 1, structured_output: { verdict: 'REQUEST_CHANGES', summary: 'One defect.', findings: [{ path: 'a.js', line: 3, priority: 'P1', disposition: 'blocking', title: 'Off by one' }], resolutions: {} }, usage: { input_tokens: 5, output_tokens: 7, thinking_tokens: 3, cache_read_tokens: 11 } } },
 ];
 
 test('AGY events render as a transcript merging deltas, deduplicating ACTIVE tool headers, and omitting prompt echo', () => {
@@ -127,4 +127,28 @@ test('long tool output is truncated with the omitted amount', () => {
   assert.match(output, /line 39\n {2}│ … \(\+6 lines\)\n$/);
   const long = render([{ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { parameters: {}, output: 'x'.repeat(450) } } }]);
   assert.match(long, /x{400}… \(\+50 chars\)\n$/);
+});
+
+test('structured output renders resolutions with redaction and workflow-command guarding', () => {
+  const secret = 'res-secret-token';
+  const output = render([{
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      structured_output: {
+        verdict: 'APPROVE',
+        summary: 'All prior findings fixed.',
+        findings: [],
+        resolutions: {
+          '10000000-0000-4000-8000-000000000001': { status: 'resolved', reason: `Fixed ${secret} ##[error]injected` },
+          'bad\n::error::id': { status: 'unresolved\n::warning::s', reason: 'Still fails\n::notice::r' },
+        },
+      },
+    },
+  }], Infinity, [secret]);
+  assert.match(output, /▶ structured_output APPROVE \(0 findings, 2 resolutions\)/);
+  assert.match(output, /resolution 10000000-0000-4000-8000-000000000001 resolved Fixed \[REDACTED\] ##\u200b\[error\]injected/);
+  assert.equal(output.includes(secret), false);
+  assert.equal(output.includes('##['), false);
+  assert.equal(output.split(/[\r\n\u0085\u2028\u2029]/).filter(line => line.trimStart().startsWith('::')).length, 0);
 });

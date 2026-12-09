@@ -130,9 +130,9 @@ const findings = mode === 'findings' ? [
  {path:'a.js',side:'RIGHT',start_line:1,line:2,priority:'P2',disposition:'blocking',title:'Range bug',body:'Concrete failure scenario.'}
 ] : [];
 const result = mode === 'incomplete-input'
- ? {verdict:'INCOMPLETE',summary:'A required review scope range could not be processed.',findings:[],resolutions:[]}
+ ? {verdict:'INCOMPLETE',summary:'A required review scope range could not be processed.',findings:[],resolutions:{}}
  : process.env.FIXTURE_RESULT ? JSON.parse(process.env.FIXTURE_RESULT)
- : {verdict: findings.length ? 'REQUEST_CHANGES' : 'APPROVE',summary:'Fixture review complete.',findings,resolutions:[]};
+ : {verdict: findings.length ? 'REQUEST_CHANGES' : 'APPROVE',summary:'Fixture review complete.',findings,resolutions:{}};
 if (isAgy) {
  emit({event:'init',conversation_id:'11111111-2222-4333-8444-555555555555',init:{model:'gemini-4-neon-high',cwd:process.cwd(),tools:['read_file','run_command']}});
  process.stderr.write('fixture stderr streaming live\\n');

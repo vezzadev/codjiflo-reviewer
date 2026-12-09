@@ -21,6 +21,22 @@ export function quote(text, limit = Infinity) {
   return shown;
 }
 
+export function formatStructuredReview(title, payload, show) {
+  const findings = Array.isArray(payload?.findings) ? payload.findings : [];
+  const resolutions = Array.isArray(payload?.resolutions)
+    ? payload.resolutions.map(item => [item?.id, item])
+    : payload?.resolutions && typeof payload.resolutions === 'object'
+      ? Object.entries(payload.resolutions)
+      : [];
+  const counts = resolutions.length ? `${findings.length} findings, ${resolutions.length} resolutions` : `${findings.length} findings`;
+  return [
+    `${title} ${show(payload?.verdict)} (${counts})`,
+    ...quote(show(payload?.summary)),
+    ...findings.map(finding => `  │ ${show(finding?.priority)} ${show(finding?.disposition)} ${show(finding?.path)}:${show(finding?.line)} ${clip(show(finding?.title), MAX_LINE)}`),
+    ...resolutions.map(([id, entry]) => `  │ resolution ${show(id)} ${show(entry?.status)} ${clip(show(entry?.reason), MAX_LINE)}`),
+  ];
+}
+
 export function redactDeep(value, redact) {
   if (typeof value === 'string') return redact(value);
   if (Array.isArray(value)) return value.map(item => redactDeep(item, redact));

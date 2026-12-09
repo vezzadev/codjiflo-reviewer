@@ -207,7 +207,7 @@ test('environment-blocked and legacy defect-free outputs post only a neutral fai
         github,
         env: { ...f.env, CODJIFLO_APPROVED_USERS: 'alice' },
         reviewer: async () => ({
-          verdict, findings: [], resolutions: [],
+          verdict, findings: [], resolutions: {},
           summary: 'Review failed before analysis: PRIVATE-INCOMPLETE-SUMMARY host-only-secret=not-a-configured-credential.',
         }),
       }));
@@ -272,7 +272,7 @@ test('oversized custom review output fails before publication', async () => {
       reviewer: async ({ prompt: instructions }) => {
         assert.match(instructions, /Report every concrete defect/);
         return {
-          verdict: 'REQUEST_CHANGES', summary: 'Oversized review result.', resolutions: [],
+          verdict: 'REQUEST_CHANGES', summary: 'Oversized review result.', resolutions: {},
           findings: Array.from({ length: 16 }, (_, index) => ({
             path: `module-${index}.js`, side: 'RIGHT', start_line: 1, line: 1,
             priority: 'P2', disposition: 'blocking', title: `Defect in module ${index}`,

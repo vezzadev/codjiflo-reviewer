@@ -549,7 +549,7 @@ test('real Git type changes and non-LF content preserve complete consumer-visibl
             reviewer: async ({ prompt: input }) => {
               await inspect(input);
               inspected = true;
-              return { verdict: 'INCOMPLETE', summary: 'Evidence inspected; no model analysis performed.', findings: [], resolutions: [] };
+              return { verdict: 'INCOMPLETE', summary: 'Evidence inspected; no model analysis performed.', findings: [], resolutions: {} };
             },
           }), /Review incomplete/);
           assert.equal(inspected, true);

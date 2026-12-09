@@ -10,7 +10,7 @@ import reviewExtension, { REVIEW_TOOLS } from '../src/omp-review-extension.mjs';
 import { secretRedactor } from '../src/redaction.mjs';
 
 const runtimeNames = ['TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME', 'UV_CACHE_DIR', 'UV_PROJECT_ENVIRONMENT', 'PYTHONPYCACHEPREFIX'];
-const result = { verdict: 'INCOMPLETE', summary: 'Required source unavailable.', findings: [], resolutions: [] };
+const result = { verdict: 'INCOMPLETE', summary: 'Required source unavailable.', findings: [], resolutions: {} };
 const rejectedCall = id => [
   { type: 'tool_execution_start', toolName: 'final_review', toolCallId: id, args: { __parseError: "Expected ',' or '}' in object" } },
   { type: 'tool_execution_end', toolName: 'final_review', toolCallId: id, isError: true, result: { content: [{ type: 'text', text: 'Validation failed' }] } },
@@ -38,13 +38,16 @@ const args = process.argv.slice(2);
 const names = ${JSON.stringify(runtimeNames)};
 const configPath = args[args.indexOf('--config') + 1];
 const hindsightConfigPath = process.env.HINDSIGHT_CONFIG;
+const contractPath = process.env.CODJIFLO_REVIEW_CONTRACT;
 await writeFile(process.env.CAPTURE, JSON.stringify({
   args, input,
   config: JSON.parse(await readFile(configPath, 'utf8')),
   configMode: (await stat(configPath)).mode & 511,
   hindsightConfig: JSON.parse(await readFile(hindsightConfigPath, 'utf8')),
   hindsightConfigMode: (await stat(hindsightConfigPath)).mode & 511,
-  env: Object.fromEntries([...names, 'HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR', 'HINDSIGHT_DISABLED', 'HINDSIGHT_CONFIG', 'HINDSIGHT_API_TOKEN', 'HINDSIGHT_API_URL'].map(name => [name, process.env[name]])),
+  contract: JSON.parse(await readFile(contractPath, 'utf8')),
+  contractMode: (await stat(contractPath)).mode & 511,
+  env: Object.fromEntries([...names, 'HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR', 'HINDSIGHT_DISABLED', 'HINDSIGHT_CONFIG', 'HINDSIGHT_API_TOKEN', 'HINDSIGHT_API_URL', 'CODJIFLO_REVIEW_CONTRACT'].map(name => [name, process.env[name]])),
   cwd: process.cwd(),
 }));
 for (const name of names) await writeFile(join(process.env[name], 'runtime-lock'), 'private');
@@ -63,9 +66,10 @@ console.log(events.map(event => JSON.stringify(event)).join('\\n'));
     HINDSIGHT_CONFIG: '/host/hindsight-must-not-be-used.json',
     HINDSIGHT_API_TOKEN: 'host-hindsight-token',
     HINDSIGHT_API_URL: 'https://hindsight.invalid',
+    CODJIFLO_REVIEW_CONTRACT: '/host/contract-must-not-be-used.json',
     ...Object.fromEntries(runtimeNames.map(name => [name, '/host/runtime-must-not-be-used'])),
   };
-  return { temp, cwd, capture, env, run: (preset = PRESETS['opus-xhigh']) => runReviewer({ preset, prompt: 'Review completely or submit INCOMPLETE.', cwd, temp, env }) };
+  return { temp, cwd, capture, env, run: (preset = PRESETS['opus-xhigh'], extra = {}) => runReviewer({ preset, prompt: 'Review completely or submit INCOMPLETE.', cwd, temp, env, ...extra }) };
 }
 
 for (const name of Object.keys(PRESETS).filter(name => PRESETS[name].runner === 'omp')) test(`OMP ${name} uses shared auth, explicit model, private scratch and cleanup`, async () => {
@@ -87,6 +91,8 @@ for (const name of Object.keys(PRESETS).filter(name => PRESETS[name].runner === 
     assert.equal(capture.configMode, 0o600);
     assert.deepEqual(capture.hindsightConfig, HINDSIGHT_DISABLED_CONFIG);
     assert.equal(capture.hindsightConfigMode, 0o600);
+    assert.deepEqual(capture.contract, { priorIds: [] });
+    assert.equal(capture.contractMode, 0o600);
     assert.equal(capture.env.HINDSIGHT_DISABLED, 'true');
     assert.equal(capture.env.HINDSIGHT_API_TOKEN, undefined);
     assert.equal(capture.env.HINDSIGHT_API_URL, undefined);
@@ -94,9 +100,11 @@ for (const name of Object.keys(PRESETS).filter(name => PRESETS[name].runner === 
     const scratch = dirname(capture.env.TMPDIR);
     assert.ok(scratch.startsWith((await realpath(f.temp)) + sep));
     assert.equal(dirname(capture.env.HINDSIGHT_CONFIG), scratch);
+    assert.equal(dirname(capture.env.CODJIFLO_REVIEW_CONTRACT), scratch);
     for (const key of runtimeNames) assert.ok(capture.env[key].startsWith(scratch + sep));
     await assert.rejects(readFile(join(capture.env.UV_CACHE_DIR, 'runtime-lock')), { code: 'ENOENT' });
     await assert.rejects(readFile(capture.env.HINDSIGHT_CONFIG), { code: 'ENOENT' });
+    await assert.rejects(readFile(capture.env.CODJIFLO_REVIEW_CONTRACT), { code: 'ENOENT' });
     await f.run(PRESETS[name]);
     const next = JSON.parse(await readFile(f.capture, 'utf8'));
     assert.notEqual(next.env.TMPDIR, capture.env.TMPDIR);
@@ -151,8 +159,8 @@ for (const [name, mutate] of [
   ['extra output fields', value => { value[0].args.extra = true; }],
   ['invalid finding', value => { value[0].args.findings = [{ path: 'a' }]; }],
   ['missing resolutions', value => { delete value[0].args.resolutions; }],
-  ['invalid resolution status', value => { value[0].args.resolutions = [{ id: 'prior', status: 'ignored', reason: 'Not supported.' }]; }],
-  ['empty resolution reason', value => { value[0].args.resolutions = [{ id: 'prior', status: 'resolved', reason: '' }]; }],
+  ['array resolutions', value => { value[0].args.resolutions = []; }],
+  ['unexpected resolution key', value => { value[0].args.resolutions = { prior: { status: 'resolved', reason: 'Fixed.' } }; }],
   ['missing terminal', value => value.pop()],
   ['nonterminal', value => { value[2].isTerminal = false; }],
   ['error assistant', value => { value[2].messages[0].stopReason = 'error'; }],
@@ -168,6 +176,58 @@ for (const [name, mutate] of [
 
 test('OMP rejects malformed JSONL records', () => {
   for (const output of [encode(events()) + '{', encode(events()) + 'null\n', encode(events()) + '[]\n']) assert.throws(() => parseOmpReview(output), /invalid JSONL/);
+});
+
+test('OMP validates priorIds resolutions in contract, parser, and extension retry path', async () => {
+  const priorIds = ['10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000002'];
+  const valid = events();
+  valid[0].args.resolutions = {
+    [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' },
+    [priorIds[1]]: { status: 'unresolved', reason: 'Still fails.' },
+  };
+  assert.deepEqual(parseOmpReview(encode(valid), priorIds), valid[0].args);
+  for (const [label, resolutions] of [
+    ['missing id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' } }],
+    ['unknown id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' }, other: { status: 'resolved', reason: 'Typo.' } }],
+    ['invalid status', { [priorIds[0]]: { status: 'ignored', reason: 'Fixed.' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+    ['empty reason', { [priorIds[0]]: { status: 'resolved', reason: '' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+    ['whitespace reason', { [priorIds[0]]: { status: 'resolved', reason: '   ' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+  ]) {
+    const bad = events();
+    bad[0].args.resolutions = resolutions;
+    assert.throws(() => parseOmpReview(encode(bad), priorIds), /invalid resolutions/, label);
+  }
+  const f = await setup();
+  try {
+    await assert.rejects(f.run(PRESETS['opus-xhigh'], { priorIds }), /invalid resolutions/);
+    const capture = JSON.parse(await readFile(f.capture, 'utf8'));
+    assert.deepEqual(capture.contract, { priorIds });
+    // Verify extension reads CODJIFLO_REVIEW_CONTRACT, registers exact keys, and rejects bad submissions without marking submitted.
+    const contractPath = join(f.temp, 'ext-contract.json');
+    await writeFile(contractPath, JSON.stringify({ priorIds }), { mode: 0o600 });
+    const previous = process.env.CODJIFLO_REVIEW_CONTRACT;
+    process.env.CODJIFLO_REVIEW_CONTRACT = contractPath;
+    try {
+      const objectShapes = [];
+      let tool;
+      const shape = { strict() { return this; }, int() { return this; }, min() { return this; }, describe() { return this; } };
+      const zod = {
+        object(fields) { objectShapes.push(Object.keys(fields)); return shape; },
+        string: () => shape, enum: () => shape, array: () => shape, number: () => shape,
+      };
+      reviewExtension({ zod, on() {}, registerTool: definition => { tool = definition; }, setActiveTools() {} });
+      assert.ok(objectShapes.some(keys => JSON.stringify(keys) === JSON.stringify(priorIds)));
+      await assert.rejects(tool.execute('c1', { resolutions: { [priorIds[0]]: { status: 'resolved', reason: 'ok' } } }), /Missing resolutions/);
+      await assert.rejects(tool.execute('c2', { resolutions: { ...valid[0].args.resolutions, extra: { status: 'resolved', reason: 'ok' } } }), /Unknown prior finding/);
+      await assert.rejects(tool.execute('c3', { resolutions: { [priorIds[0]]: { status: 'resolved', reason: '   ' }, [priorIds[1]]: { status: 'resolved', reason: 'ok' } } }), /non-blank reason/);
+      // A rejected submission does not lock out the corrected retry.
+      assert.equal((await tool.execute('c4', { resolutions: valid[0].args.resolutions })).details.accepted, true);
+      await assert.rejects(tool.execute('c5', { resolutions: valid[0].args.resolutions }), /only be submitted once/);
+    } finally {
+      if (previous === undefined) delete process.env.CODJIFLO_REVIEW_CONTRACT;
+      else process.env.CODJIFLO_REVIEW_CONTRACT = previous;
+    }
+  } finally { await rm(f.temp, { recursive: true, force: true }); }
 });
 
 test('OMP names a final_review that OMP ran as a bash tool command', () => {

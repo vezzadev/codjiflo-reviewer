@@ -7,13 +7,13 @@ import { runReviewer, parseAgyReview, AGY_REVIEW_SETTINGS, HINDSIGHT_DISABLED_CO
 import { PRESETS, presetRunner } from '../src/commands.mjs';
 import { reviewInput } from '../src/evidence.mjs';
 import { envSecrets } from '../src/redaction.mjs';
-import { schema } from '../src/prompt.mjs';
+import { reviewSchema, schema } from '../src/prompt.mjs';
 import { validateResult } from '../src/review.mjs';
 
 const runtimeNames = ['TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME', 'UV_CACHE_DIR', 'UV_PROJECT_ENVIRONMENT', 'PYTHONPYCACHEPREFIX'];
 const conversationId = '11111111-2222-4333-8444-555555555555';
 const stepOnlyConversationId = '22222222-3333-4444-8555-666666666666';
-const result = { verdict: 'INCOMPLETE', summary: 'Required source unavailable.', findings: [], resolutions: [] };
+const result = { verdict: 'INCOMPLETE', summary: 'Required source unavailable.', findings: [], resolutions: {} };
 const events = () => [
   { event: 'init', conversation_id: conversationId, init: { model: 'gemini-4-neon-high', cwd: '/repo', tools: ['read_file', 'run_command'] } },
   { event: 'step_update', step_update: { conversation_id: stepOnlyConversationId, step_index: 0, state: 'DONE', step_type: 'user_input' } },
@@ -254,10 +254,42 @@ for (const [name, mutate] of [
   ['extra output field', value => { value.at(-1).result.structured_output.extra = true; }],
   ['invalid finding', value => { value.at(-1).result.structured_output.findings = [{ path: 'a' }]; }],
   ['missing resolutions', value => { delete value.at(-1).result.structured_output.resolutions; }],
-  ['empty resolution reason', value => { value.at(-1).result.structured_output.resolutions = [{ id: 'p', status: 'resolved', reason: '' }]; }],
+  ['array resolutions', value => { value.at(-1).result.structured_output.resolutions = []; }],
+  ['unexpected resolution key', value => { value.at(-1).result.structured_output.resolutions = { p: { status: 'resolved', reason: 'fixed' } }; }],
 ]) test(`Antigravity fails closed on ${name}`, () => {
   const stream = events(); mutate(stream);
   assert.throws(() => parseAgyReview(encode(stream)), /Antigravity review/);
+});
+
+test('Antigravity constrains schema resolutions to exact priorIds and validates non-blank reasons', async () => {
+  const priorIds = ['10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000002'];
+  const expectedSchema = reviewSchema(priorIds);
+  assert.deepEqual(expectedSchema.properties.resolutions.required, priorIds);
+  assert.equal(expectedSchema.properties.resolutions.additionalProperties, false);
+  assert.equal(expectedSchema.properties.resolutions.properties[priorIds[0]].properties.reason.pattern, '\\S');
+  const valid = events();
+  valid.at(-1).result.structured_output.resolutions = {
+    [priorIds[0]]: { status: 'resolved', reason: 'Fixed in latest commit.' },
+    [priorIds[1]]: { status: 'unresolved', reason: 'Still reproducible.' },
+  };
+  assert.deepEqual(parseAgyReview(encode(valid), priorIds), valid.at(-1).result.structured_output);
+  for (const [label, resolutions] of [
+    ['missing id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' } }],
+    ['unknown id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' }, '99999999-0000-4000-8000-000000000009': { status: 'resolved', reason: 'Typo.' } }],
+    ['empty reason', { [priorIds[0]]: { status: 'resolved', reason: '' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+    ['whitespace reason', { [priorIds[0]]: { status: 'resolved', reason: '   \t\n ' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+  ]) {
+    const bad = events();
+    bad.at(-1).result.structured_output.resolutions = resolutions;
+    assert.throws(() => parseAgyReview(encode(bad), priorIds), /invalid resolutions/, label);
+  }
+  const f = await setup();
+  try {
+    // Capture the exact schema written to --json-schema when priorIds are supplied.
+    await assert.rejects(f.run(PRESETS['neon-xhigh'], 'Review.', { priorIds }), /invalid resolutions/);
+    const capture = JSON.parse(await readFile(f.capture, 'utf8'));
+    assert.deepEqual(capture.schema, expectedSchema);
+  } finally { await rm(f.temp, { recursive: true, force: true }); }
 });
 
 test('Antigravity rejects malformed JSONL records', () => {

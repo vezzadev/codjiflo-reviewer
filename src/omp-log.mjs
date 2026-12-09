@@ -1,4 +1,4 @@
-import { MAX_ARGS, MAX_LINE, MAX_RESULT_LINES, clip, ndjsonLogFormatter, quote, redactDeep } from './log-format.mjs';
+import { MAX_ARGS, MAX_RESULT_LINES, clip, formatStructuredReview, ndjsonLogFormatter, quote, redactDeep } from './log-format.mjs';
 
 // Renders OMP's `--mode json` event stream as a readable transcript for the
 // process log. The raw stream stays the protocol input of parseOmpReview.
@@ -19,11 +19,7 @@ function assistantLines(message, show) {
 function toolStartLines(event, show, redact) {
   const args = event.args && typeof event.args === 'object' ? event.args : {};
   const title = `▶ ${show(event.toolName)}${typeof event.intent === 'string' ? ` — ${clip(show(event.intent), 120)}` : ''}`;
-  if (event.toolName === 'final_review') {
-    const findings = Array.isArray(args.findings) ? args.findings : [];
-    return [`${title} ${show(args.verdict)} (${findings.length} findings)`, ...quote(show(args.summary)),
-      ...findings.map(finding => `  │ ${show(finding?.priority)} ${show(finding?.disposition)} ${show(finding?.path)}:${show(finding?.line)} ${clip(show(finding?.title), MAX_LINE)}`)];
-  }
+  if (event.toolName === 'final_review') return formatStructuredReview(title, args, show);
   if (typeof args.command === 'string') return [title, ...quote(show(args.command)).map(line => line.replace('│', '$'))];
   return [title, `  │ ${clip(JSON.stringify(redactDeep(args, redact)), MAX_ARGS)}`];
 }

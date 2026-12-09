@@ -39,28 +39,50 @@ export function validateResult(result, files, cap, priorFindings = []) {
   if (result?.verdict === 'INCOMPLETE') {
     throw new Error('Review incomplete; no defect verdict. Required analysis could not be completed. See provider logs for details.');
   }
-  if (!result || !['APPROVE', 'REQUEST_CHANGES'].includes(result.verdict) || typeof result.summary !== 'string' || !result.summary.trim() || !Array.isArray(result.findings) || result.findings.length > cap || !Array.isArray(result.resolutions)) throw new Error('Malformed review output');
+  if (!result || !['APPROVE', 'REQUEST_CHANGES'].includes(result.verdict) || typeof result.summary !== 'string' || !result.summary.trim()
+      || !Array.isArray(result.findings) || result.findings.length > cap
+      || !result.resolutions || typeof result.resolutions !== 'object' || Array.isArray(result.resolutions)) throw new Error('Malformed review output');
   for (const finding of result.findings) {
     if (!validFinding(finding) || Object.keys(finding).sort().join() !== [...FINDING_FIELDS].sort().join()) throw new Error('Malformed finding');
   }
   const priorIds = new Set(priorFindings.map(finding => finding.id));
-  const resolutions = new Map();
-  for (const resolution of result.resolutions) {
-    if (!resolution || Object.keys(resolution).sort().join() !== 'id,reason,status'
-        || !priorIds.has(resolution.id) || resolutions.has(resolution.id)
+  const actualKeys = Object.keys(result.resolutions);
+  const unknown = actualKeys.filter(id => !priorIds.has(id)).length;
+  const missing = priorFindings.filter(finding => !Object.hasOwn(result.resolutions, finding.id)).length;
+  let invalidEntry = 0;
+  let blankReason = 0;
+  for (const id of actualKeys) {
+    if (!priorIds.has(id)) continue;
+    const resolution = result.resolutions[id];
+    if (!resolution || typeof resolution !== 'object' || Array.isArray(resolution)
+        || Object.keys(resolution).sort().join() !== 'reason,status'
         || !['resolved', 'unresolved'].includes(resolution.status)
-        || typeof resolution.reason !== 'string' || !resolution.reason.trim()) throw new Error('Malformed finding resolutions');
-    resolutions.set(resolution.id, resolution);
+        || typeof resolution.reason !== 'string') {
+      invalidEntry++;
+    } else if (!resolution.reason.trim()) {
+      blankReason++;
+    }
   }
-  if (resolutions.size !== priorIds.size) throw new Error('Finding resolutions must cover every prior finding exactly once');
-  const carried = priorFindings.filter(finding => resolutions.get(finding.id).status === 'unresolved');
+  if (unknown || invalidEntry || blankReason) {
+    const parts = [
+      unknown && `${unknown} unknown id`,
+      invalidEntry && `${invalidEntry} invalid entry`,
+      blankReason && `${blankReason} blank reason`,
+      missing && `${missing} missing id`,
+    ].filter(Boolean);
+    throw new Error(`Malformed finding resolutions: ${parts.join(', ')} (got ${actualKeys.length}, expected ${priorIds.size})`);
+  }
+  if (missing) {
+    throw new Error(`Finding resolutions must cover every prior finding exactly once (${missing} missing; got ${actualKeys.length}, expected ${priorIds.size})`);
+  }
+  const carried = priorFindings.filter(finding => result.resolutions[finding.id].status === 'unresolved');
   const blockers = [...result.findings, ...carried].some(finding => finding.disposition === 'blocking');
   if (result.verdict === 'APPROVE' && blockers) throw new Error('Approval contradicts blocking findings');
   if (result.verdict === 'REQUEST_CHANGES' && !blockers) {
     throw new Error('Changes request has no blocking defect findings; refusing a defect verdict');
   }
   for (const finding of carried) {
-    result.summary += `\n\n### Outstanding [${finding.priority}] ${finding.title} (${finding.disposition})\n\nFinding ID: \`${finding.id}\`\nOriginal commit: \`${finding.originHead}\`\nOriginal location: \`${finding.path}\` (${finding.side} ${finding.start_line}-${finding.line})\n\n${finding.body}\n\nCurrent assessment: ${resolutions.get(finding.id).reason}`;
+    result.summary += `\n\n### Outstanding [${finding.priority}] ${finding.title} (${finding.disposition})\n\nFinding ID: \`${finding.id}\`\nOriginal commit: \`${finding.originHead}\`\nOriginal location: \`${finding.path}\` (${finding.side} ${finding.start_line}-${finding.line})\n\n${finding.body}\n\nCurrent assessment: ${result.resolutions[finding.id].reason}`;
   }
   const comments = [];
   for (const finding of result.findings) {
@@ -195,11 +217,12 @@ export async function review({ request, github, env = process.env, reviewer = ru
     const currentDiff = JSON.stringify([...files.values()].map(file => ({ filename: file.path, previous_filename: file.previousPath, patch: file.patch })), null, 2);
     const customInstructions = currentPromptBlob === undefined ? undefined : await git(['cat-file', 'blob', currentPromptBlob]);
     const { prompt: input, evidenceDir } = await reviewInput({ preset, options: { level: preset.level, mode, base, head, scope, diff, currentDiff, customInstructions, priorFindings }, cwd, temp, git });
-    const result = await reviewer({ preset, prompt: input, evidenceDir, cwd, temp, env: reviewEnv, logStream });
+    const priorIds = priorFindings.map(finding => finding.id);
+    const result = await reviewer({ preset, prompt: input, evidenceDir, priorIds, cwd, temp, env: reviewEnv, logStream });
     const comments = validateResult(result, files, preset.level === 'xhigh' ? 15 : 10, priorFindings);
     const publication = randomUUID();
     const resultPath = output ?? `codjiflo-result-${publication}.json`;
-    const unresolved = new Set(result.resolutions.filter(resolution => resolution.status === 'unresolved').map(resolution => resolution.id));
+    const unresolved = new Set(priorFindings.filter(finding => result.resolutions[finding.id].status === 'unresolved').map(finding => finding.id));
     const findings = [
       ...priorFindings.filter(finding => unresolved.has(finding.id)),
       ...result.findings.map(finding => ({ id: randomUUID(), originHead: head, ...finding })),
