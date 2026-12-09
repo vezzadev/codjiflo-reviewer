@@ -4,7 +4,7 @@ export const REVIEW_TOOLS = ['read', 'grep', 'glob', 'find', 'bash', 'final_revi
 
 function loadPriorIds() {
   const path = process.env.CODJIFLO_REVIEW_CONTRACT;
-  if (!path) return [];
+  if (!path) throw new Error('CODJIFLO_REVIEW_CONTRACT is required');
   const contract = JSON.parse(readFileSync(path, 'utf8'));
   if (!Array.isArray(contract?.priorIds) || new Set(contract.priorIds).size !== contract.priorIds.length
       || contract.priorIds.some(id => typeof id !== 'string' || !id)) {
@@ -28,7 +28,7 @@ export default function reviewExtension(pi) {
   });
   const resolutionEntry = () => z.object({
     status: z.enum(['resolved', 'unresolved']),
-    reason: z.string().min(1).describe('Evidence-based reason for the status.'),
+    reason: z.string().min(1).regex(/\S/).describe('Evidence-based reason for the status.'),
   }).strict();
   const resolutionsSchema = z.object(Object.fromEntries(priorIds.map(id => [id, resolutionEntry()]))).strict()
     .describe(priorIds.length
@@ -55,23 +55,27 @@ export default function reviewExtension(pi) {
     }).strict(),
     async execute(_toolCallId, params) {
       if (submitted) throw new Error('final_review may only be submitted once');
-      if (params !== undefined || priorIds.length > 0) {
-        const entries = params?.resolutions;
-        if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
-          throw new Error('resolutions must be an object keyed by every supplied prior finding ID');
-        }
-        const unknown = Object.keys(entries).filter(id => !priorIdSet.has(id));
-        if (unknown.length) throw new Error(`Unknown prior finding resolution IDs: ${unknown.join(', ')}`);
-        const missing = priorIds.filter(id => !Object.hasOwn(entries, id));
-        if (missing.length) throw new Error(`Missing resolutions for prior finding IDs: ${missing.join(', ')}`);
-        for (const id of priorIds) {
-          const entry = entries[id];
-          if (!entry || typeof entry !== 'object' || Array.isArray(entry)
-              || Object.keys(entry).sort().join() !== 'reason,status'
-              || !['resolved', 'unresolved'].includes(entry.status)
-              || typeof entry.reason !== 'string' || !entry.reason.trim()) {
-            throw new Error(`Resolution for prior finding ${id} must have a valid status and non-blank reason`);
-          }
+      const entries = params?.resolutions;
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+        throw new Error('resolutions must be an object keyed by every supplied prior finding ID');
+      }
+      const allowPartial = params?.verdict === 'INCOMPLETE';
+      const unknown = Object.keys(entries).filter(id => !priorIdSet.has(id));
+      const missing = allowPartial ? [] : priorIds.filter(id => !Object.hasOwn(entries, id));
+      if (unknown.length || missing.length) {
+        const parts = [
+          unknown.length && `Unknown prior finding resolution IDs: ${unknown.join(', ')}`,
+          missing.length && `Missing resolutions for prior finding IDs: ${missing.join(', ')}`,
+        ].filter(Boolean);
+        throw new Error(parts.join('; '));
+      }
+      for (const id of Object.keys(entries)) {
+        const entry = entries[id];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+            || Object.keys(entry).sort().join() !== 'reason,status'
+            || !['resolved', 'unresolved'].includes(entry.status)
+            || typeof entry.reason !== 'string' || !entry.reason.trim()) {
+          throw new Error(`Resolution for prior finding ${id} must have a valid status and non-blank reason`);
         }
       }
       submitted = true;

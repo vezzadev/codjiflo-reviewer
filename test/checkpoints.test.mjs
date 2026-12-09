@@ -134,6 +134,18 @@ test('invalid reconciliation fails before native publication', async t => {
   });
 });
 
+test('INCOMPLETE with unassessed prior findings reports incomplete review instead of schema error', async t => {
+  for (const preset of ['neon-xhigh', 'opus-xhigh']) await t.test(preset, async () => {
+    const f = await fixture();
+    try {
+      const old = entry(f.previous);
+      f.state.reviews = [priorReview(f, [old])];
+      await assert.rejects(f.run({ preset, mode: 'incomplete-input' }), /Review incomplete; no defect verdict/);
+      assert.equal(posts(f).length, 0);
+    } finally { await f.close(); }
+  });
+});
+
 test('full scans retain the latest valid outstanding ledger across checkpoint incompatibilities', async t => {
   for (const scenario of ['explicit-full', 'base', 'preset', 'same-head', 'history', 'instructions', 'superseded', 'dismissed']) await t.test(scenario, async () => {
     const f = await fixture(scenario === 'instructions' ? { headPrompt: 'New review instructions.' } : {});

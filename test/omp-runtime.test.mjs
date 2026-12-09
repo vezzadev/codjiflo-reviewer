@@ -180,49 +180,66 @@ test('OMP rejects malformed JSONL records', () => {
 
 test('OMP validates priorIds resolutions in contract, parser, and extension retry path', async () => {
   const priorIds = ['10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000002'];
+  // INCOMPLETE allows empty/partial resolutions so validateResult reports the incomplete blocker instead of a schema error.
+  assert.deepEqual(parseOmpReview(encode(events()), priorIds), result);
   const valid = events();
+  valid[0].args.verdict = 'REQUEST_CHANGES';
   valid[0].args.resolutions = {
     [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' },
     [priorIds[1]]: { status: 'unresolved', reason: 'Still fails.' },
   };
   assert.deepEqual(parseOmpReview(encode(valid), priorIds), valid[0].args);
-  for (const [label, resolutions] of [
-    ['missing id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' } }],
-    ['unknown id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' }, other: { status: 'resolved', reason: 'Typo.' } }],
-    ['invalid status', { [priorIds[0]]: { status: 'ignored', reason: 'Fixed.' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
-    ['empty reason', { [priorIds[0]]: { status: 'resolved', reason: '' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
-    ['whitespace reason', { [priorIds[0]]: { status: 'resolved', reason: '   ' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+  for (const [label, resolutions, pattern] of [
+    ['missing id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 missing; got 1, expected 2/],
+    ['unknown id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' }, other: { status: 'resolved', reason: 'Typo.' } }, /invalid resolutions: 1 unknown id, 1 missing id \(got 2, expected 2\)/],
+    ['invalid status', { [priorIds[0]]: { status: 'ignored', reason: 'Fixed.' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 invalid entry \(got 2, expected 2\)/],
+    ['empty reason', { [priorIds[0]]: { status: 'resolved', reason: '' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 blank reason \(got 2, expected 2\)/],
+    ['whitespace reason', { [priorIds[0]]: { status: 'resolved', reason: '   ' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 blank reason \(got 2, expected 2\)/],
   ]) {
     const bad = events();
+    bad[0].args.verdict = 'APPROVE';
     bad[0].args.resolutions = resolutions;
-    assert.throws(() => parseOmpReview(encode(bad), priorIds), /invalid resolutions/, label);
+    assert.throws(() => parseOmpReview(encode(bad), priorIds), pattern, label);
   }
   const f = await setup();
   try {
-    await assert.rejects(f.run(PRESETS['opus-xhigh'], { priorIds }), /invalid resolutions/);
+    const incomplete = await f.run(PRESETS['opus-xhigh'], { priorIds });
+    assert.deepEqual(incomplete, result);
     const capture = JSON.parse(await readFile(f.capture, 'utf8'));
     assert.deepEqual(capture.contract, { priorIds });
-    // Verify extension reads CODJIFLO_REVIEW_CONTRACT, registers exact keys, and rejects bad submissions without marking submitted.
-    const contractPath = join(f.temp, 'ext-contract.json');
-    await writeFile(contractPath, JSON.stringify({ priorIds }), { mode: 0o600 });
+    // Missing CODJIFLO_REVIEW_CONTRACT fails closed rather than defaulting to [].
     const previous = process.env.CODJIFLO_REVIEW_CONTRACT;
-    process.env.CODJIFLO_REVIEW_CONTRACT = contractPath;
+    delete process.env.CODJIFLO_REVIEW_CONTRACT;
+    const shape = { strict() { return this; }, int() { return this; }, min() { return this; }, regex() { return this; }, describe() { return this; } };
+    const noopZod = { object: () => shape, string: () => shape, enum: () => shape, array: () => shape, number: () => shape };
     try {
+      assert.throws(() => reviewExtension({ zod: noopZod, on() {}, registerTool() {}, setActiveTools() {} }), /CODJIFLO_REVIEW_CONTRACT is required/);
+      // Verify extension reads CODJIFLO_REVIEW_CONTRACT, registers exact keys with regex, and rejects bad submissions without marking submitted.
+      const contractPath = join(f.temp, 'ext-contract.json');
+      await writeFile(contractPath, JSON.stringify({ priorIds }), { mode: 0o600 });
+      process.env.CODJIFLO_REVIEW_CONTRACT = contractPath;
       const objectShapes = [];
+      let regexCalls = 0;
       let tool;
-      const shape = { strict() { return this; }, int() { return this; }, min() { return this; }, describe() { return this; } };
+      const trackedShape = { strict() { return this; }, int() { return this; }, min() { return this; }, regex() { regexCalls++; return this; }, describe() { return this; } };
       const zod = {
-        object(fields) { objectShapes.push(Object.keys(fields)); return shape; },
-        string: () => shape, enum: () => shape, array: () => shape, number: () => shape,
+        object(fields) { objectShapes.push(Object.keys(fields)); return trackedShape; },
+        string: () => trackedShape, enum: () => trackedShape, array: () => trackedShape, number: () => trackedShape,
       };
       reviewExtension({ zod, on() {}, registerTool: definition => { tool = definition; }, setActiveTools() {} });
       assert.ok(objectShapes.some(keys => JSON.stringify(keys) === JSON.stringify(priorIds)));
-      await assert.rejects(tool.execute('c1', { resolutions: { [priorIds[0]]: { status: 'resolved', reason: 'ok' } } }), /Missing resolutions/);
-      await assert.rejects(tool.execute('c2', { resolutions: { ...valid[0].args.resolutions, extra: { status: 'resolved', reason: 'ok' } } }), /Unknown prior finding/);
-      await assert.rejects(tool.execute('c3', { resolutions: { [priorIds[0]]: { status: 'resolved', reason: '   ' }, [priorIds[1]]: { status: 'resolved', reason: 'ok' } } }), /non-blank reason/);
+      assert.equal(regexCalls, priorIds.length);
+      await assert.rejects(tool.execute('c0'), /resolutions must be an object/);
+      await assert.rejects(tool.execute('c1', { verdict: 'APPROVE', resolutions: { [priorIds[0]]: { status: 'resolved', reason: 'ok' } } }), /Missing resolutions/);
+      await assert.rejects(tool.execute('c2', { verdict: 'APPROVE', resolutions: { [priorIds[0]]: { status: 'resolved', reason: 'ok' }, extra: { status: 'resolved', reason: 'ok' } } }), error => /Unknown prior finding/.test(error.message) && /Missing resolutions/.test(error.message));
+      await assert.rejects(tool.execute('c3', { verdict: 'APPROVE', resolutions: { [priorIds[0]]: { status: 'resolved', reason: '   ' }, [priorIds[1]]: { status: 'resolved', reason: 'ok' } } }), /non-blank reason/);
       // A rejected submission does not lock out the corrected retry.
-      assert.equal((await tool.execute('c4', { resolutions: valid[0].args.resolutions })).details.accepted, true);
-      await assert.rejects(tool.execute('c5', { resolutions: valid[0].args.resolutions }), /only be submitted once/);
+      assert.equal((await tool.execute('c4', { verdict: 'REQUEST_CHANGES', resolutions: valid[0].args.resolutions })).details.accepted, true);
+      await assert.rejects(tool.execute('c5', { verdict: 'REQUEST_CHANGES', resolutions: valid[0].args.resolutions }), /only be submitted once/);
+      // INCOMPLETE accepts empty resolutions without a schema/missing-key rejection.
+      let incompleteTool;
+      reviewExtension({ zod, on() {}, registerTool: definition => { incompleteTool = definition; }, setActiveTools() {} });
+      assert.equal((await incompleteTool.execute('c6', { verdict: 'INCOMPLETE', resolutions: {} })).details.accepted, true);
     } finally {
       if (previous === undefined) delete process.env.CODJIFLO_REVIEW_CONTRACT;
       else process.env.CODJIFLO_REVIEW_CONTRACT = previous;
@@ -247,33 +264,45 @@ test('OMP names a final_review that OMP ran as a bash tool command', () => {
 });
 
 test('trusted extension narrows active tools, blocks mutation and requires unique submission', async () => {
-  const handlers = new Map(); let tool; const active = [];
-  const shape = { strict() { return this; }, int() { return this; }, min() { return this; }, describe() { return this; } };
-  const zod = Object.fromEntries(['object', 'string', 'enum', 'array', 'number'].map(name => [name, () => shape]));
-  reviewExtension({ zod, on: (name, handler) => handlers.set(name, handler), registerTool: definition => { tool = definition; }, setActiveTools: names => active.push(names) });
-  await handlers.get('session_start')(); await handlers.get('before_agent_start')();
-  assert.deepEqual(active, [REVIEW_TOOLS, REVIEW_TOOLS]);
-  for (const name of ['write', 'edit', 'task', 'eval', 'manage_skill', 'mcp__external']) assert.equal(handlers.get('tool_call')({ toolName: name }).block, true);
-  for (const name of REVIEW_TOOLS) assert.equal(handlers.get('tool_call')({ toolName: name }), undefined);
-  assert.equal(handlers.get('session_stop')().decision, 'block');
-  // A failed provider request gets one continuation however many internal
-  // retries it took; failing again ends the session. A completed message in
-  // between restores the guard.
-  const failed = { message: { role: 'assistant', stopReason: 'error', errorMessage: 'model is not supported' } };
-  for (let retry = 0; retry < 4; retry++) handlers.get('message_end')(failed);
-  assert.equal(handlers.get('session_stop')().decision, 'block');
-  handlers.get('message_end')({ message: { role: 'custom', customType: 'session-stop-continuation' } });
-  handlers.get('message_end')({ message: { role: 'assistant', stopReason: 'stop' } });
-  assert.equal(handlers.get('session_stop')().decision, 'block');
-  for (let retry = 0; retry < 4; retry++) handlers.get('message_end')(failed);
-  assert.equal(handlers.get('session_stop')().decision, 'block');
-  handlers.get('message_end')(failed);
-  assert.equal(handlers.get('session_stop')(), undefined);
-  handlers.get('message_end')({ message: { role: 'assistant', stopReason: 'stop' } });
-  assert.equal(handlers.get('session_stop')().decision, 'block');
-  assert.equal((await tool.execute()).details.accepted, true);
-  await assert.rejects(tool.execute(), /only be submitted once/);
-  assert.equal(handlers.get('session_stop')(), undefined);
+  const temp = await mkdtemp(join(tmpdir(), 'codjiflo-ext-test-'));
+  const contractPath = join(temp, 'contract.json');
+  await writeFile(contractPath, JSON.stringify({ priorIds: [] }), { mode: 0o600 });
+  const previous = process.env.CODJIFLO_REVIEW_CONTRACT;
+  process.env.CODJIFLO_REVIEW_CONTRACT = contractPath;
+  try {
+    const handlers = new Map(); let tool; const active = [];
+    const shape = { strict() { return this; }, int() { return this; }, min() { return this; }, regex() { return this; }, describe() { return this; } };
+    const zod = Object.fromEntries(['object', 'string', 'enum', 'array', 'number'].map(name => [name, () => shape]));
+    reviewExtension({ zod, on: (name, handler) => handlers.set(name, handler), registerTool: definition => { tool = definition; }, setActiveTools: names => active.push(names) });
+    await handlers.get('session_start')(); await handlers.get('before_agent_start')();
+    assert.deepEqual(active, [REVIEW_TOOLS, REVIEW_TOOLS]);
+    for (const name of ['write', 'edit', 'task', 'eval', 'manage_skill', 'mcp__external']) assert.equal(handlers.get('tool_call')({ toolName: name }).block, true);
+    for (const name of REVIEW_TOOLS) assert.equal(handlers.get('tool_call')({ toolName: name }), undefined);
+    assert.equal(handlers.get('session_stop')().decision, 'block');
+    // A failed provider request gets one continuation however many internal
+    // retries it took; failing again ends the session. A completed message in
+    // between restores the guard.
+    const failed = { message: { role: 'assistant', stopReason: 'error', errorMessage: 'model is not supported' } };
+    for (let retry = 0; retry < 4; retry++) handlers.get('message_end')(failed);
+    assert.equal(handlers.get('session_stop')().decision, 'block');
+    handlers.get('message_end')({ message: { role: 'custom', customType: 'session-stop-continuation' } });
+    handlers.get('message_end')({ message: { role: 'assistant', stopReason: 'stop' } });
+    assert.equal(handlers.get('session_stop')().decision, 'block');
+    for (let retry = 0; retry < 4; retry++) handlers.get('message_end')(failed);
+    assert.equal(handlers.get('session_stop')().decision, 'block');
+    handlers.get('message_end')(failed);
+    assert.equal(handlers.get('session_stop')(), undefined);
+    handlers.get('message_end')({ message: { role: 'assistant', stopReason: 'stop' } });
+    assert.equal(handlers.get('session_stop')().decision, 'block');
+    await assert.rejects(tool.execute('c0'), /resolutions must be an object/);
+    assert.equal((await tool.execute('c1', { verdict: 'APPROVE', resolutions: {} })).details.accepted, true);
+    await assert.rejects(tool.execute('c2', { verdict: 'APPROVE', resolutions: {} }), /only be submitted once/);
+    assert.equal(handlers.get('session_stop')(), undefined);
+  } finally {
+    if (previous === undefined) delete process.env.CODJIFLO_REVIEW_CONTRACT;
+    else process.env.CODJIFLO_REVIEW_CONTRACT = previous;
+    await rm(temp, { recursive: true, force: true });
+  }
 });
 
 test('shared redactor handles chunk splits, overlaps and newly added secrets', () => {

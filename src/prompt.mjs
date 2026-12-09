@@ -14,7 +14,7 @@ function resolutionEntrySchema() {
   };
 }
 
-export function reviewSchema(priorIds = []) {
+export function reviewSchema(priorIds = [], { allowPartialResolutions = false } = {}) {
   if (!Array.isArray(priorIds) || new Set(priorIds).size !== priorIds.length
       || priorIds.some(id => typeof id !== 'string' || !id)) {
     throw new Error('Prior finding IDs must be unique nonempty strings');
@@ -25,7 +25,7 @@ export function reviewSchema(priorIds = []) {
       verdict: { type: 'string', enum: ['APPROVE', 'REQUEST_CHANGES', 'INCOMPLETE'] },
       summary: { type: 'string' },
       resolutions: {
-        type: 'object', additionalProperties: false, required: [...priorIds],
+        type: 'object', additionalProperties: false, required: allowPartialResolutions ? [] : [...priorIds],
         properties: Object.fromEntries(priorIds.map(id => [id, resolutionEntrySchema()])),
       },
       findings: { type: 'array', items: {
@@ -35,6 +35,43 @@ export function reviewSchema(priorIds = []) {
       } },
     },
   };
+}
+
+// Leak-free resolution mismatch summary shared by protocol parsers and validateResult
+// (counts and categories only; never includes IDs, titles, or reasons).
+export function describeResolutionMismatch(resolutions, priorIds = [], { allowPartial = false } = {}) {
+  if (!resolutions || typeof resolutions !== 'object' || Array.isArray(resolutions)) {
+    return { kind: 'non-object', message: 'non-object resolutions' };
+  }
+  const expected = new Set(priorIds);
+  const actualKeys = Object.keys(resolutions);
+  const unknown = actualKeys.filter(id => !expected.has(id)).length;
+  const missing = allowPartial ? 0 : priorIds.filter(id => !Object.hasOwn(resolutions, id)).length;
+  let invalidEntry = 0;
+  let blankReason = 0;
+  for (const id of actualKeys) {
+    if (!expected.has(id)) continue;
+    const entry = resolutions[id];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+        || Object.keys(entry).sort().join() !== 'reason,status'
+        || !['resolved', 'unresolved'].includes(entry.status)
+        || typeof entry.reason !== 'string') {
+      invalidEntry++;
+    } else if (!entry.reason.trim()) {
+      blankReason++;
+    }
+  }
+  if (!unknown && !invalidEntry && !blankReason && !missing) return null;
+  if (!unknown && !invalidEntry && !blankReason) {
+    return { kind: 'missing', message: `${missing} missing; got ${actualKeys.length}, expected ${expected.size}` };
+  }
+  const parts = [
+    unknown && `${unknown} unknown id`,
+    invalidEntry && `${invalidEntry} invalid entry`,
+    blankReason && `${blankReason} blank reason`,
+    missing && `${missing} missing id`,
+  ].filter(Boolean);
+  return { kind: 'malformed', message: `${parts.join(', ')} (got ${actualKeys.length}, expected ${expected.size})` };
 }
 
 export const schema = reviewSchema();

@@ -9,6 +9,7 @@ import { runProcess, runReviewer } from './runner.mjs';
 import { publishReview, reportPublicationFailure, workflowRunUrl, validateReviewBody } from './publication.mjs';
 import { sanitizeGitEnv } from './git-environment.mjs';
 import { FINDING_FIELDS, validFinding, latestCheckpoint, getCheckpointSnapshot } from './checkpoints.mjs';
+import { describeResolutionMismatch } from './prompt.mjs';
 
 export function outstandingFindings(reviews) {
   return latestCheckpoint(reviews)?.value.findings ?? [];
@@ -45,36 +46,9 @@ export function validateResult(result, files, cap, priorFindings = []) {
   for (const finding of result.findings) {
     if (!validFinding(finding) || Object.keys(finding).sort().join() !== [...FINDING_FIELDS].sort().join()) throw new Error('Malformed finding');
   }
-  const priorIds = new Set(priorFindings.map(finding => finding.id));
-  const actualKeys = Object.keys(result.resolutions);
-  const unknown = actualKeys.filter(id => !priorIds.has(id)).length;
-  const missing = priorFindings.filter(finding => !Object.hasOwn(result.resolutions, finding.id)).length;
-  let invalidEntry = 0;
-  let blankReason = 0;
-  for (const id of actualKeys) {
-    if (!priorIds.has(id)) continue;
-    const resolution = result.resolutions[id];
-    if (!resolution || typeof resolution !== 'object' || Array.isArray(resolution)
-        || Object.keys(resolution).sort().join() !== 'reason,status'
-        || !['resolved', 'unresolved'].includes(resolution.status)
-        || typeof resolution.reason !== 'string') {
-      invalidEntry++;
-    } else if (!resolution.reason.trim()) {
-      blankReason++;
-    }
-  }
-  if (unknown || invalidEntry || blankReason) {
-    const parts = [
-      unknown && `${unknown} unknown id`,
-      invalidEntry && `${invalidEntry} invalid entry`,
-      blankReason && `${blankReason} blank reason`,
-      missing && `${missing} missing id`,
-    ].filter(Boolean);
-    throw new Error(`Malformed finding resolutions: ${parts.join(', ')} (got ${actualKeys.length}, expected ${priorIds.size})`);
-  }
-  if (missing) {
-    throw new Error(`Finding resolutions must cover every prior finding exactly once (${missing} missing; got ${actualKeys.length}, expected ${priorIds.size})`);
-  }
+  const mismatch = describeResolutionMismatch(result.resolutions, priorFindings.map(finding => finding.id));
+  if (mismatch?.kind === 'malformed') throw new Error(`Malformed finding resolutions: ${mismatch.message}`);
+  if (mismatch?.kind === 'missing') throw new Error(`Finding resolutions must cover every prior finding exactly once (${mismatch.message})`);
   const carried = priorFindings.filter(finding => result.resolutions[finding.id].status === 'unresolved');
   const blockers = [...result.findings, ...carried].some(finding => finding.disposition === 'blocking');
   if (result.verdict === 'APPROVE' && blockers) throw new Error('Approval contradicts blocking findings');
@@ -222,9 +196,8 @@ export async function review({ request, github, env = process.env, reviewer = ru
     const comments = validateResult(result, files, preset.level === 'xhigh' ? 15 : 10, priorFindings);
     const publication = randomUUID();
     const resultPath = output ?? `codjiflo-result-${publication}.json`;
-    const unresolved = new Set(priorFindings.filter(finding => result.resolutions[finding.id].status === 'unresolved').map(finding => finding.id));
     const findings = [
-      ...priorFindings.filter(finding => unresolved.has(finding.id)),
+      ...priorFindings.filter(finding => result.resolutions[finding.id].status === 'unresolved'),
       ...result.findings.map(finding => ({ id: randomUUID(), originHead: head, ...finding })),
     ];
     const marker = `<!-- codjiflo-reviewer:v4 ${JSON.stringify({ head, base, kickoffId, preset: request.preset, findings }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')} -->`;

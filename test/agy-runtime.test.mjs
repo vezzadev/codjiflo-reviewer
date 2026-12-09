@@ -267,26 +267,32 @@ test('Antigravity constrains schema resolutions to exact priorIds and validates 
   assert.deepEqual(expectedSchema.properties.resolutions.required, priorIds);
   assert.equal(expectedSchema.properties.resolutions.additionalProperties, false);
   assert.equal(expectedSchema.properties.resolutions.properties[priorIds[0]].properties.reason.pattern, '\\S');
+  // INCOMPLETE allows empty/partial resolutions so validateResult reports the incomplete blocker instead of a schema error.
+  assert.deepEqual(parseAgyReview(encode(events()), priorIds), result);
   const valid = events();
+  valid.at(-1).result.structured_output.verdict = 'REQUEST_CHANGES';
   valid.at(-1).result.structured_output.resolutions = {
     [priorIds[0]]: { status: 'resolved', reason: 'Fixed in latest commit.' },
     [priorIds[1]]: { status: 'unresolved', reason: 'Still reproducible.' },
   };
   assert.deepEqual(parseAgyReview(encode(valid), priorIds), valid.at(-1).result.structured_output);
-  for (const [label, resolutions] of [
-    ['missing id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' } }],
-    ['unknown id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' }, '99999999-0000-4000-8000-000000000009': { status: 'resolved', reason: 'Typo.' } }],
-    ['empty reason', { [priorIds[0]]: { status: 'resolved', reason: '' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
-    ['whitespace reason', { [priorIds[0]]: { status: 'resolved', reason: '   \t\n ' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }],
+  for (const [label, resolutions, pattern] of [
+    ['missing id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 missing; got 1, expected 2/],
+    ['unknown id', { [priorIds[0]]: { status: 'resolved', reason: 'Fixed.' }, '99999999-0000-4000-8000-000000000009': { status: 'resolved', reason: 'Typo.' } }, /invalid resolutions: 1 unknown id, 1 missing id \(got 2, expected 2\)/],
+    ['empty reason', { [priorIds[0]]: { status: 'resolved', reason: '' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 blank reason \(got 2, expected 2\)/],
+    ['whitespace reason', { [priorIds[0]]: { status: 'resolved', reason: '   \t\n ' }, [priorIds[1]]: { status: 'resolved', reason: 'Fixed.' } }, /invalid resolutions: 1 blank reason \(got 2, expected 2\)/],
   ]) {
     const bad = events();
+    bad.at(-1).result.structured_output.verdict = 'APPROVE';
     bad.at(-1).result.structured_output.resolutions = resolutions;
-    assert.throws(() => parseAgyReview(encode(bad), priorIds), /invalid resolutions/, label);
+    assert.throws(() => parseAgyReview(encode(bad), priorIds), pattern, label);
   }
   const f = await setup();
   try {
     // Capture the exact schema written to --json-schema when priorIds are supplied.
-    await assert.rejects(f.run(PRESETS['neon-xhigh'], 'Review.', { priorIds }), /invalid resolutions/);
+    const incomplete = await f.run(PRESETS['neon-xhigh'], 'Review.', { priorIds });
+    assert.deepEqual(incomplete, result);
+    assert.throws(() => validateResult(incomplete, new Map(), 15), /Review incomplete/);
     const capture = JSON.parse(await readFile(f.capture, 'utf8'));
     assert.deepEqual(capture.schema, expectedSchema);
   } finally { await rm(f.temp, { recursive: true, force: true }); }

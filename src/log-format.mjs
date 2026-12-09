@@ -23,11 +23,9 @@ export function quote(text, limit = Infinity) {
 
 export function formatStructuredReview(title, payload, show) {
   const findings = Array.isArray(payload?.findings) ? payload.findings : [];
-  const resolutions = Array.isArray(payload?.resolutions)
-    ? payload.resolutions.map(item => [item?.id, item])
-    : payload?.resolutions && typeof payload.resolutions === 'object'
-      ? Object.entries(payload.resolutions)
-      : [];
+  const resolutions = payload?.resolutions && typeof payload.resolutions === 'object' && !Array.isArray(payload.resolutions)
+    ? Object.entries(payload.resolutions)
+    : [];
   const counts = resolutions.length ? `${findings.length} findings, ${resolutions.length} resolutions` : `${findings.length} findings`;
   return [
     `${title} ${show(payload?.verdict)} (${counts})`,

@@ -236,6 +236,7 @@ Opt-in native smokes exercise the installed `agy` / `omp` and actual models:
 
 ```sh
 node test/agy-native-smoke.mjs neon-medium
+node test/agy-incremental-native-smoke.mjs neon-medium
 node test/omp-native-smoke.mjs opus-medium
 node test/omp-incremental-native-smoke.mjs opus-medium
 ```

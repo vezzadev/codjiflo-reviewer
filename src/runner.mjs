@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { presetRunner } from './commands.mjs';
-import { reviewSchema } from './prompt.mjs';
+import { describeResolutionMismatch, reviewSchema } from './prompt.mjs';
 import { envSecrets, secretRedactor } from './redaction.mjs';
 import { ompLogFormatter } from './omp-log.mjs';
 import { agyLogFormatter } from './agy-log.mjs';
@@ -68,19 +68,25 @@ function matchesSchema(value, definition) {
 }
 
 // Leak-free top-level schema mismatch summary for public diagnostics (never includes values or unknown key names).
-function schemaMismatchDetail(value, definition) {
+function schemaMismatchDetail(value, definition, priorIds, allowPartial) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'missing or non-object';
   const problems = [];
   for (const key of definition.required) {
     if (!Object.hasOwn(value, key)) problems.push(`missing ${key}`);
-    else if (!matchesSchema(value[key], definition.properties[key])) problems.push(`invalid ${key}`);
+    else if (!matchesSchema(value[key], definition.properties[key])) {
+      if (key === 'resolutions') {
+        const detail = describeResolutionMismatch(value.resolutions, priorIds, { allowPartial });
+        problems.push(detail ? `invalid resolutions: ${detail.message}` : 'invalid resolutions');
+      } else {
+        problems.push(`invalid ${key}`);
+      }
+    }
   }
   if (Object.keys(value).some(key => !Object.hasOwn(definition.properties, key))) problems.push('unexpected fields');
   return problems.join(', ') || 'schema mismatch';
 }
 
 export function parseOmpReview(stdout, priorIds = []) {
-  const expectedSchema = reviewSchema(priorIds);
   let events;
   try { events = stdout.split('\n').filter(line => line.trim()).map(line => JSON.parse(line)); }
   catch { throw new Error('OMP review failed: invalid JSONL protocol output. See process logs for details.'); }
@@ -109,10 +115,14 @@ export function parseOmpReview(stdout, priorIds = []) {
   const retriedIds = new Set(allEnds.filter(event => event.isError === true && typeof event.toolCallId === 'string' && early(event)).map(event => event.toolCallId));
   const retried = event => early(event) && retriedIds.has(event.toolCallId);
   const starts = allStarts.filter(event => !retried(event)), ends = allEnds.filter(event => !retried(event));
-  if (starts.length !== 1 || ends.length !== 1 || typeof starts[0].toolCallId !== 'string' || !starts[0].toolCallId
-      || ends[0].toolCallId !== starts[0].toolCallId || ends[0].isError !== false
+  const singleAcceptedCall = starts.length === 1 && ends.length === 1 && ends[0].isError === false;
+  const allowPartial = singleAcceptedCall && starts[0].args?.verdict === 'INCOMPLETE';
+  const expectedSchema = reviewSchema(priorIds, { allowPartialResolutions: allowPartial });
+  const schemaValid = singleAcceptedCall && matchesSchema(starts[0].args, expectedSchema);
+  if (!singleAcceptedCall || typeof starts[0].toolCallId !== 'string' || !starts[0].toolCallId
+      || ends[0].toolCallId !== starts[0].toolCallId
       || events.indexOf(ends[0]) <= events.indexOf(starts[0]) || events.indexOf(ends[0]) >= terminalIndex
-      || !matchesSchema(starts[0].args, expectedSchema)) {
+      || !schemaValid) {
     // Counts only: with withheld logs this message is the sole diagnostic, and call arguments are review content.
     const failed = allEnds.filter(event => event.isError !== false).length;
     // OMP 19.1+ tool commands run inside bash and never reach this parser as tools; the bash
@@ -120,16 +130,14 @@ export function parseOmpReview(stdout, priorIds = []) {
     const viaShell = events.filter(event => event.type === 'tool_execution_end' && event.toolName === 'bash')
       .flatMap(event => Array.isArray(event.result?.details?.toolCommands) ? event.result.details.toolCommands : [])
       .filter(command => command?.tool === 'final_review' && command.mode === 'execute').length;
-    const argsInvalid = starts.length === 1 && ends.length === 1 && ends[0].isError === false;
-    const mismatch = argsInvalid && !matchesSchema(starts[0].args, expectedSchema) ? ` (${schemaMismatchDetail(starts[0].args, expectedSchema)})` : '';
-    const detail = `${allStarts.length} started, ${allEnds.length} completed, ${failed} rejected${argsInvalid ? `, arguments or ordering invalid${mismatch}` : ''}${viaShell ? `; final_review ran ${viaShell}x as a bash tool command` : ''}`;
+    const mismatch = singleAcceptedCall && !schemaValid ? ` (${schemaMismatchDetail(starts[0].args, expectedSchema, priorIds, allowPartial)})` : '';
+    const detail = `${allStarts.length} started, ${allEnds.length} completed, ${failed} rejected${singleAcceptedCall ? `, arguments or ordering invalid${mismatch}` : ''}${viaShell ? `; final_review ran ${viaShell}x as a bash tool command` : ''}`;
     throw new Error(`OMP review failed: missing, duplicate, failed or malformed final_review result (final_review calls: ${detail}).`);
   }
   return starts[0].args;
 }
 
 export function parseAgyReview(stdout, priorIds = []) {
-  const expectedSchema = reviewSchema(priorIds);
   let events;
   try { events = stdout.split('\n').filter(line => line.trim()).map(line => JSON.parse(line)); }
   catch { throw new Error('Antigravity review failed: invalid JSONL protocol output. See process logs for details.'); }
@@ -147,8 +155,10 @@ export function parseAgyReview(stdout, priorIds = []) {
       || events.slice(terminalIndex + 1).some(event => ['init', 'step_update', 'result'].includes(event.event))) {
     throw new Error('Antigravity review did not complete successfully (missing, duplicate, or unsuccessful terminal result).');
   }
+  const allowPartial = result.structured_output?.verdict === 'INCOMPLETE';
+  const expectedSchema = reviewSchema(priorIds, { allowPartialResolutions: allowPartial });
   if (!matchesSchema(result.structured_output, expectedSchema)) {
-    throw new Error(`Antigravity review failed: missing or malformed structured_output result (${schemaMismatchDetail(result.structured_output, expectedSchema)}).`);
+    throw new Error(`Antigravity review failed: missing or malformed structured_output result (${schemaMismatchDetail(result.structured_output, expectedSchema, priorIds, allowPartial)}).`);
   }
   return result.structured_output;
 }
