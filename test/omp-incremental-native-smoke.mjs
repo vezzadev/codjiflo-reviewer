@@ -90,7 +90,7 @@ async function runRound(expectedVerdict, expectedMode) {
 try {
   const first = await runRound('REQUEST_CHANGES', 'full');
   assert.ok(first.checkpoint.findings.some(finding => finding.disposition === 'blocking'));
-  assert.deepEqual(first.result.resolutions, []);
+  assert.deepEqual(first.result.resolutions, {});
   const priorIds = first.checkpoint.findings.map(finding => finding.id).sort();
   const notes = 'changed\n' + 'context\n'.repeat(7) + 'Unrelated note updated.\n';
   await f.advance({ 'settings.txt': 'minimum=-1\n' + notes });
@@ -99,13 +99,13 @@ try {
   assert.ok(second.scopePatch.includes('+Unrelated note updated.'));
   assert.deepEqual(second.result.findings, [], 'An unchanged prior blocker must not be reported as a new finding');
   assert.deepEqual(second.checkpoint.findings.map(finding => finding.id).sort(), priorIds);
-  assert.deepEqual(second.result.resolutions.map(resolution => resolution.id).sort(), priorIds);
-  assert.ok(second.result.resolutions.some(resolution => resolution.status === 'unresolved'));
+  assert.deepEqual(Object.keys(second.result.resolutions).sort(), priorIds);
+  assert.ok(Object.values(second.result.resolutions).some(resolution => resolution.status === 'unresolved'));
   assert.ok(second.checkpoint.findings.some(finding => priorIds.includes(finding.id) && finding.disposition === 'blocking'));
   await f.advance({ 'settings.txt': 'minimum=0\n' + notes });
   const third = await runRound('APPROVE', 'incremental');
-  assert.deepEqual(third.result.resolutions.map(resolution => resolution.id).sort(), second.checkpoint.findings.map(finding => finding.id).sort());
-  assert.ok(third.result.resolutions.every(resolution => resolution.status === 'resolved'));
+  assert.deepEqual(Object.keys(third.result.resolutions).sort(), second.checkpoint.findings.map(finding => finding.id).sort());
+  assert.ok(Object.values(third.result.resolutions).every(resolution => resolution.status === 'resolved'));
   assert.deepEqual(third.checkpoint.findings, []);
   console.log(JSON.stringify({ preset, sourceConsumedEveryRound: true, defectOutsideIncrementalPatch: true, nativePublicationEveryRound: true, rounds }));
 } catch (error) {

@@ -189,26 +189,26 @@ test('latest legacy or malformed marker prevents falling back to an older checkp
 test('malformed or contradictory results cannot approve', () => {
   const files = filesFromApi(metadata);
   assert.throws(() => validateResult({}, files, 15));
-  assert.throws(() => validateResult({ verdict: 'APPROVE', summary: 'ok', findings: [finding], resolutions: [] }, files, 15));
-  assert.throws(() => validateResult({ verdict: 'APPROVE', summary: '', findings: [], resolutions: [] }, files, 15));
-  assert.throws(() => validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Found bug', findings: [{ ...finding, disposition: 'unknown' }], resolutions: [] }, files, 15));
-  assert.equal(validateResult({ verdict: 'APPROVE', summary: 'Advisory only', findings: [{ ...finding, disposition: 'advisory' }], resolutions: [] }, files, 15).length, 1);
-  assert.equal(validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Found bug', findings: [finding], resolutions: [] }, files, 15).length, 1);
+  assert.throws(() => validateResult({ verdict: 'APPROVE', summary: 'ok', findings: [finding], resolutions: {} }, files, 15));
+  assert.throws(() => validateResult({ verdict: 'APPROVE', summary: '', findings: [], resolutions: {} }, files, 15));
+  assert.throws(() => validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Found bug', findings: [{ ...finding, disposition: 'unknown' }], resolutions: {} }, files, 15));
+  assert.equal(validateResult({ verdict: 'APPROVE', summary: 'Advisory only', findings: [{ ...finding, disposition: 'advisory' }], resolutions: {} }, files, 15).length, 1);
+  assert.equal(validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Found bug', findings: [finding], resolutions: {} }, files, 15).length, 1);
 });
 
 test('incomplete analysis and defect-free changes requests fail without a verdict', () => {
   const files = filesFromApi(metadata);
   for (const findings of [[], [finding]]) {
     assert.throws(() => validateResult({
-      verdict: 'INCOMPLETE', summary: 'Required docs missing; pwsh.exe unavailable; DNS failed.', findings, resolutions: [],
+      verdict: 'INCOMPLETE', summary: 'Required docs missing; pwsh.exe unavailable; DNS failed.', findings, resolutions: {},
     }, files, 15));
   }
   for (const findings of [[], [{ ...finding, disposition: 'advisory' }]]) {
     assert.throws(() => validateResult({
-      verdict: 'REQUEST_CHANGES', summary: 'Review failed before the ten-angle analysis; this is not a defect verdict.', findings, resolutions: [],
+      verdict: 'REQUEST_CHANGES', summary: 'Review failed before the ten-angle analysis; this is not a defect verdict.', findings, resolutions: {},
     }, files, 15), /no blocking defect findings/);
   }
-  const unanchorable = { verdict: 'REQUEST_CHANGES', summary: 'Concrete defect found.', findings: [{ ...finding, line: 999 }], resolutions: [] };
+  const unanchorable = { verdict: 'REQUEST_CHANGES', summary: 'Concrete defect found.', findings: [{ ...finding, line: 999 }], resolutions: {} };
   assert.deepEqual(validateResult(unanchorable, files, 15), []);
   assert.equal(unanchorable.verdict, 'REQUEST_CHANGES');
   assert.match(unanchorable.summary, /Broken result/);
@@ -247,7 +247,7 @@ test('left anchors reject context; ranges require legal endpoints, not deleted i
 test('missing and truncated API patches preserve advisory approval in the review summary', () => {
   for (const patch of [undefined, '@@ -1,2 +1,2 @@\n-old\n+new', '@@ -1 +1 @@\n-old\n+new']) {
     const files = filesFromApi([{ filename: 'a.js', additions: 2, deletions: 2, patch }]);
-    const result = { verdict: 'APPROVE', summary: 'Review complete.', findings: [{ ...finding, disposition: 'advisory' }], resolutions: [] };
+    const result = { verdict: 'APPROVE', summary: 'Review complete.', findings: [{ ...finding, disposition: 'advisory' }], resolutions: {} };
     assert.deepEqual(validateResult(result, files, 10), []);
     assert.equal(result.verdict, 'APPROVE');
     assert.match(result.summary, /Broken result/);

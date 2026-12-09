@@ -34,7 +34,7 @@ for (const [preset, cap] of [['neon-medium', 10], ['neon-xhigh', 15], ['opus-med
     const files = filesFromApi([{ filename: 'a.js', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }]);
     for (const blocking of [0, 1]) {
       const findings = Array.from({ length: cap }, (_, index) => ({ ...finding, title: `Finding ${index}`, disposition: index < blocking ? 'blocking' : 'advisory' }));
-      const result = { verdict: blocking ? 'REQUEST_CHANGES' : 'APPROVE', summary: 'Complete.', findings, resolutions: [] };
+      const result = { verdict: blocking ? 'REQUEST_CHANGES' : 'APPROVE', summary: 'Complete.', findings, resolutions: {} };
       assert.equal(validateResult(result, files, cap).length, cap);
       assert.throws(() => validateResult({ ...result, findings: [...findings, { ...finding, disposition: 'advisory', title: 'One over cap' }] }, files, cap));
     }
@@ -61,7 +61,7 @@ for (const [preset, cap] of [['neon-medium', 10], ['neon-xhigh', 15], ['opus-med
         const findings = candidates.slice(0, cap);
         return {
           verdict: findings.length ? 'REQUEST_CHANGES' : 'APPROVE', summary: 'Inspected every file in the supplied scope.', findings,
-          resolutions: await Promise.all(prior.map(async item => ({ id: item.id, status: (await readFile(join(cwd, item.path), 'utf8')).includes('export const defect = ') ? 'unresolved' : 'resolved', reason: 'Checked the current module implementation.' }))),
+          resolutions: Object.fromEntries(await Promise.all(prior.map(async item => [item.id, { status: (await readFile(join(cwd, item.path), 'utf8')).includes('export const defect = ') ? 'unresolved' : 'resolved', reason: 'Checked the current module implementation.' }]))),
         };
       };
       const invoke = mode => review({ request: { repo: 'org/repo', number: 1, requester: 'Alice', preset, mode }, github, env: { ...f.env, CODJIFLO_APPROVED_USERS: 'alice' }, output: join(f.temp, 'publication.json'), reviewer: analyze });
@@ -103,7 +103,7 @@ test('a large old-origin carried ledger stays incremental and is never truncated
     const prior = Array.from({ length: 24 }, (_, index) => entry(f.base, { title: `Carried ${index}`, path: `unchanged-${index}.js` }));
     f.state.reviews = [checkpoint(f.previous, f.base, prior, 'opus-medium')];
     assert.equal(baseline(f.state.reviews, f.base, 'opus-medium').head, f.previous);
-    await f.run({ preset: 'opus-medium', providerEnv: { FIXTURE_RESULT: JSON.stringify({ verdict: 'REQUEST_CHANGES', summary: 'All carried evidence retained.', findings: [], resolutions: prior.map(item => ({ id: item.id, status: 'unresolved', reason: 'Still reproducible.' })) }) } });
+    await f.run({ preset: 'opus-medium', providerEnv: { FIXTURE_RESULT: JSON.stringify({ verdict: 'REQUEST_CHANGES', summary: 'All carried evidence retained.', findings: [], resolutions: Object.fromEntries(prior.map(item => [item.id, { status: 'unresolved', reason: 'Still reproducible.' }])) }) } });
     assert.deepEqual(ledger(published(f).body).findings, prior);
     assert.deepEqual(published(f).comments, []);
     const input = await readFile(f.capture, 'utf8');
@@ -117,13 +117,13 @@ test('a CRLF published checkpoint is reused without altering ledger strings or p
   const f = await fixture();
   try {
     const added = { ...finding, path: 'a.js', title: 'Literal \\r remains literal', body: 'Embedded carriage return\r and newline\n and résumé <!-- marker --> remain exact.' };
-    await f.run({ providerEnv: { FIXTURE_RESULT: JSON.stringify({ verdict: 'REQUEST_CHANGES', summary: 'Initial publication.', findings: [added], resolutions: [] }) } });
+    await f.run({ providerEnv: { FIXTURE_RESULT: JSON.stringify({ verdict: 'REQUEST_CHANGES', summary: 'Initial publication.', findings: [added], resolutions: {} }) } });
     const original = ledger(published(f).body).findings;
     f.state.reviews.at(-1).body = f.state.reviews.at(-1).body.replaceAll('\n', '\r\n');
     assert.deepEqual(outstandingFindings(f.state.reviews), original);
     assert.equal(baseline(f.state.reviews, f.base, 'neon-xhigh').head, f.head);
     const next = await f.advance({ 'a.js': 'new\nchanged CRLF round\n' });
-    await f.run({ providerEnv: { FIXTURE_RESULT: JSON.stringify({ verdict: 'REQUEST_CHANGES', summary: 'Reconciled unchanged evidence.', findings: [], resolutions: original.map(item => ({ id: item.id, status: 'unresolved', reason: 'Still reproducible.' })) }) } });
+    await f.run({ providerEnv: { FIXTURE_RESULT: JSON.stringify({ verdict: 'REQUEST_CHANGES', summary: 'Reconciled unchanged evidence.', findings: [], resolutions: Object.fromEntries(original.map(item => [item.id, { status: 'unresolved', reason: 'Still reproducible.' }])) }) } });
     assert.deepEqual(ledger(published(f).body).findings, original);
     assert.deepEqual(published(f).comments, []);
     const input = await readFile(f.capture, 'utf8');

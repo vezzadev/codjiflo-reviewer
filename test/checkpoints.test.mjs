@@ -27,8 +27,9 @@ test('a checkpoint from a preset that no longer exists keeps its findings outsta
   assert.equal(baseline(reviews, base, 'opus-xhigh'), null);
 });
 const ledger = body => JSON.parse(/^<!-- codjiflo-reviewer:v4 (\{[^\n]+\}) -->$/.exec(body.split('\n').filter(line => line.startsWith('<!-- codjiflo-reviewer:v4 ')).at(-1))[1]);
-const resolution = (finding, status = 'unresolved', reason = 'The original failure still occurs.') => ({ id: finding.id, status, reason });
-const result = (resolutions, verdict = 'REQUEST_CHANGES', findings = []) => ({ verdict, summary: 'Review completed.', findings, resolutions });
+const resolution = (finding, status = 'unresolved', reason = 'The original failure still occurs.') => [finding.id, { status, reason }];
+const resolutionsOf = entries => Array.isArray(entries) ? Object.fromEntries(entries) : entries;
+const result = (resolutions, verdict = 'REQUEST_CHANGES', findings = []) => ({ verdict, summary: 'Review completed.', findings, resolutions: resolutionsOf(resolutions) });
 const run = (f, output, options = {}) => f.run({ ...options, providerEnv: { FIXTURE_RESULT: JSON.stringify(output) } });
 
 test('changes-requested checkpoints support partial resolution across several real Git rounds', async () => {
@@ -105,9 +106,14 @@ test('host assigns fresh UUIDs and origins to every new finding while retaining 
 test('resolution coverage is exact and unresolved blockers cannot be omitted or downgraded', () => {
   const prior = entry('a'.repeat(40));
   const good = resolution(prior);
-  for (const resolutions of [undefined, [], [good, good], [{ ...good, id: randomUUID() }], [{ ...good, reason: '' }], [{ ...good, reason: '  ' }], [{ ...good, status: 'ignored' }], [{ ...good, disposition: 'advisory' }]]) {
-    assert.throws(() => validateResult(result(resolutions), new Map(), 15, [prior]));
+  const entryOf = good[1];
+  for (const resolutions of [undefined, [], {}, { [randomUUID()]: entryOf }, { [prior.id]: { ...entryOf, reason: '' } }, { [prior.id]: { ...entryOf, reason: '  ' } }, { [prior.id]: { ...entryOf, status: 'ignored' } }, { [prior.id]: { ...entryOf, disposition: 'advisory' } }]) {
+    assert.throws(() => validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Review completed.', findings: [], resolutions }, new Map(), 15, [prior]));
   }
+  const secretReason = 'PRIVATE-REASON-TEXT';
+  assert.throws(() => validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Review completed.', findings: [], resolutions: { [randomUUID()]: { status: 'resolved', reason: secretReason } } }, new Map(), 15, [prior]), error => /1 unknown id/.test(error.message) && !error.message.includes(secretReason) && !error.message.includes(prior.id));
+  assert.throws(() => validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Review completed.', findings: [], resolutions: { [prior.id]: { status: 'resolved', reason: '   ' } } }, new Map(), 15, [prior]), /1 blank reason/);
+  assert.throws(() => validateResult({ verdict: 'REQUEST_CHANGES', summary: 'Review completed.', findings: [], resolutions: {} }, new Map(), 15, [prior]), /1 missing; got 0, expected 1/);
   assert.throws(() => validateResult(result([good], 'APPROVE'), new Map(), 15, [prior]), /blocking/);
   assert.deepEqual(validateResult(result([good]), new Map(), 15, [prior]), []);
   assert.deepEqual(validateResult(result([resolution(prior, 'resolved')], 'APPROVE'), new Map(), 15, [prior]), []);
@@ -116,13 +122,25 @@ test('resolution coverage is exact and unresolved blockers cannot be omitted or 
 });
 
 test('invalid reconciliation fails before native publication', async t => {
-  for (const scenario of ['missing', 'duplicate', 'unknown', 'approval']) await t.test(scenario, async () => {
+  for (const scenario of ['missing', 'unknown', 'blank-reason', 'approval']) await t.test(scenario, async () => {
     const f = await fixture();
     try {
       const old = entry(f.previous);
       f.state.reviews = [priorReview(f, [old])];
-      const resolutions = scenario === 'missing' ? [] : scenario === 'duplicate' ? [resolution(old), resolution(old)] : scenario === 'unknown' ? [resolution({ id: randomUUID() })] : [resolution(old)];
+      const resolutions = scenario === 'missing' ? [] : scenario === 'unknown' ? [resolution({ id: randomUUID() })] : scenario === 'blank-reason' ? [resolution(old, 'resolved', '   ')] : [resolution(old)];
       await assert.rejects(run(f, result(resolutions, scenario === 'approval' ? 'APPROVE' : 'REQUEST_CHANGES')));
+      assert.equal(posts(f).length, 0);
+    } finally { await f.close(); }
+  });
+});
+
+test('INCOMPLETE with unassessed prior findings reports incomplete review instead of schema error', async t => {
+  for (const preset of ['neon-xhigh', 'opus-xhigh']) await t.test(preset, async () => {
+    const f = await fixture();
+    try {
+      const old = entry(f.previous);
+      f.state.reviews = [priorReview(f, [old])];
+      await assert.rejects(f.run({ preset, mode: 'incomplete-input' }), /Review incomplete; no defect verdict/);
       assert.equal(posts(f).length, 0);
     } finally { await f.close(); }
   });

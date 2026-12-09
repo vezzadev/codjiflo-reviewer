@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { presetRunner } from './commands.mjs';
-import { schema } from './prompt.mjs';
+import { describeResolutionMismatch, reviewSchema } from './prompt.mjs';
 import { envSecrets, secretRedactor } from './redaction.mjs';
 import { ompLogFormatter } from './omp-log.mjs';
 import { agyLogFormatter } from './agy-log.mjs';
@@ -55,16 +55,38 @@ function matchesSchema(value, definition) {
   if (definition.type === 'integer') return Number.isInteger(value) && value >= definition.minimum;
   if (definition.type === 'string') {
     if (typeof value !== 'string') return false;
-    if (definition.minLength === undefined) return true;
-    // JSON Schema counts Unicode code points, not UTF-16 code units.
-    let length = 0;
-    for (const character of value) length++;
-    return length >= definition.minLength;
+    if (definition.minLength !== undefined) {
+      // JSON Schema counts Unicode code points, not UTF-16 code units.
+      let length = 0;
+      for (const character of value) length++;
+      if (length < definition.minLength) return false;
+    }
+    if (definition.pattern !== undefined && !new RegExp(definition.pattern).test(value)) return false;
+    return true;
   }
   return typeof value === definition.type;
 }
 
-export function parseOmpReview(stdout) {
+// Leak-free top-level schema mismatch summary for public diagnostics (never includes values or unknown key names).
+function schemaMismatchDetail(value, definition, priorIds, allowPartial) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'missing or non-object';
+  const problems = [];
+  for (const key of definition.required) {
+    if (!Object.hasOwn(value, key)) problems.push(`missing ${key}`);
+    else if (!matchesSchema(value[key], definition.properties[key])) {
+      if (key === 'resolutions') {
+        const detail = describeResolutionMismatch(value.resolutions, priorIds, { allowPartial });
+        problems.push(detail ? `invalid resolutions: ${detail.message}` : 'invalid resolutions');
+      } else {
+        problems.push(`invalid ${key}`);
+      }
+    }
+  }
+  if (Object.keys(value).some(key => !Object.hasOwn(definition.properties, key))) problems.push('unexpected fields');
+  return problems.join(', ') || 'schema mismatch';
+}
+
+export function parseOmpReview(stdout, priorIds = []) {
   let events;
   try { events = stdout.split('\n').filter(line => line.trim()).map(line => JSON.parse(line)); }
   catch { throw new Error('OMP review failed: invalid JSONL protocol output. See process logs for details.'); }
@@ -93,10 +115,14 @@ export function parseOmpReview(stdout) {
   const retriedIds = new Set(allEnds.filter(event => event.isError === true && typeof event.toolCallId === 'string' && early(event)).map(event => event.toolCallId));
   const retried = event => early(event) && retriedIds.has(event.toolCallId);
   const starts = allStarts.filter(event => !retried(event)), ends = allEnds.filter(event => !retried(event));
-  if (starts.length !== 1 || ends.length !== 1 || typeof starts[0].toolCallId !== 'string' || !starts[0].toolCallId
-      || ends[0].toolCallId !== starts[0].toolCallId || ends[0].isError !== false
+  const singleAcceptedCall = starts.length === 1 && ends.length === 1 && ends[0].isError === false;
+  const allowPartial = singleAcceptedCall && starts[0].args?.verdict === 'INCOMPLETE';
+  const expectedSchema = reviewSchema(priorIds, { allowPartialResolutions: allowPartial });
+  const schemaValid = singleAcceptedCall && matchesSchema(starts[0].args, expectedSchema);
+  if (!singleAcceptedCall || typeof starts[0].toolCallId !== 'string' || !starts[0].toolCallId
+      || ends[0].toolCallId !== starts[0].toolCallId
       || events.indexOf(ends[0]) <= events.indexOf(starts[0]) || events.indexOf(ends[0]) >= terminalIndex
-      || !matchesSchema(starts[0].args, schema)) {
+      || !schemaValid) {
     // Counts only: with withheld logs this message is the sole diagnostic, and call arguments are review content.
     const failed = allEnds.filter(event => event.isError !== false).length;
     // OMP 19.1+ tool commands run inside bash and never reach this parser as tools; the bash
@@ -104,13 +130,14 @@ export function parseOmpReview(stdout) {
     const viaShell = events.filter(event => event.type === 'tool_execution_end' && event.toolName === 'bash')
       .flatMap(event => Array.isArray(event.result?.details?.toolCommands) ? event.result.details.toolCommands : [])
       .filter(command => command?.tool === 'final_review' && command.mode === 'execute').length;
-    const detail = `${allStarts.length} started, ${allEnds.length} completed, ${failed} rejected${starts.length === 1 && ends.length === 1 && ends[0].isError === false ? ', arguments or ordering invalid' : ''}${viaShell ? `; final_review ran ${viaShell}x as a bash tool command` : ''}`;
+    const mismatch = singleAcceptedCall && !schemaValid ? ` (${schemaMismatchDetail(starts[0].args, expectedSchema, priorIds, allowPartial)})` : '';
+    const detail = `${allStarts.length} started, ${allEnds.length} completed, ${failed} rejected${singleAcceptedCall ? `, arguments or ordering invalid${mismatch}` : ''}${viaShell ? `; final_review ran ${viaShell}x as a bash tool command` : ''}`;
     throw new Error(`OMP review failed: missing, duplicate, failed or malformed final_review result (final_review calls: ${detail}).`);
   }
   return starts[0].args;
 }
 
-export function parseAgyReview(stdout) {
+export function parseAgyReview(stdout, priorIds = []) {
   let events;
   try { events = stdout.split('\n').filter(line => line.trim()).map(line => JSON.parse(line)); }
   catch { throw new Error('Antigravity review failed: invalid JSONL protocol output. See process logs for details.'); }
@@ -128,8 +155,10 @@ export function parseAgyReview(stdout) {
       || events.slice(terminalIndex + 1).some(event => ['init', 'step_update', 'result'].includes(event.event))) {
     throw new Error('Antigravity review did not complete successfully (missing, duplicate, or unsuccessful terminal result).');
   }
-  if (!matchesSchema(result.structured_output, schema)) {
-    throw new Error('Antigravity review failed: missing or malformed structured_output result.');
+  const allowPartial = result.structured_output?.verdict === 'INCOMPLETE';
+  const expectedSchema = reviewSchema(priorIds, { allowPartialResolutions: allowPartial });
+  if (!matchesSchema(result.structured_output, expectedSchema)) {
+    throw new Error(`Antigravity review failed: missing or malformed structured_output result (${schemaMismatchDetail(result.structured_output, expectedSchema, priorIds, allowPartial)}).`);
   }
   return result.structured_output;
 }
@@ -253,15 +282,19 @@ function runtimeScratchEnv(base) {
   };
 }
 
-function reviewerEnv(env, runtimeEnv, hindsightConfigPath) {
+function reviewerEnv(env, runtimeEnv, hindsightConfigPath, contractPath) {
   const inherited = Object.fromEntries(
-    Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith('HINDSIGHT_')),
+    Object.entries(env).filter(([key]) => {
+      const upper = key.toUpperCase();
+      return !upper.startsWith('HINDSIGHT_') && upper !== 'CODJIFLO_REVIEW_CONTRACT';
+    }),
   );
   return {
     ...inherited,
     ...runtimeEnv,
     HINDSIGHT_DISABLED: 'true',
     HINDSIGHT_CONFIG: hindsightConfigPath,
+    ...(contractPath ? { CODJIFLO_REVIEW_CONTRACT: contractPath } : {}),
   };
 }
 
@@ -272,12 +305,13 @@ function failureStatus(error) {
     : 'could not run';
 }
 
-async function runAgyReviewer({ preset, prompt, evidenceDir, cwd, parent, env, logStream }) {
+async function runAgyReviewer({ preset, prompt, evidenceDir, priorIds = [], cwd, parent, env, logStream }) {
   const model = env.CODJIFLO_NEON_MODEL || preset.model;
   if (preset.provider !== 'antigravity' || typeof model !== 'string'
       || !AGY_MODEL_SLUG.test(model) || AGY_EFFORT_SUFFIX.test(model)) {
     throw new Error('Antigravity review model must be a base Antigravity model slug without provider prefix or effort suffix');
   }
+  const activeSchema = reviewSchema(priorIds);
   const verifiedEvidence = await validateEvidenceDir(evidenceDir, parent);
   const scratch = await mkdtemp(join(parent, 'review-runtime-'));
   // Isolate writable tool caches/temp dirs from the ephemeral schema/settings files,
@@ -297,7 +331,7 @@ async function runAgyReviewer({ preset, prompt, evidenceDir, cwd, parent, env, l
     const settingsPath = join(scratch, 'settings.json');
     const hindsightConfigPath = join(scratch, 'hindsight.json');
     await Promise.all([
-      writeFile(schemaPath, JSON.stringify(schema), { mode: 0o600 }),
+      writeFile(schemaPath, JSON.stringify(activeSchema), { mode: 0o600 }),
       writeFile(settingsPath, JSON.stringify(AGY_REVIEW_SETTINGS), { mode: 0o600 }),
       writeFile(hindsightConfigPath, JSON.stringify(HINDSIGHT_DISABLED_CONFIG), { mode: 0o600 }),
     ]);
@@ -325,14 +359,14 @@ async function runAgyReviewer({ preset, prompt, evidenceDir, cwd, parent, env, l
     await cleanupAgyConversations(stdout, env).catch(() => {});
     await rm(scratch, { recursive: true, force: true });
   }
-  try { return parseAgyReview(stdout); }
+  try { return parseAgyReview(stdout, priorIds); }
   catch (error) {
     const diagnostic = agyDiagnostics(stdout, out.redact);
     throw new Error(`${error.message}${diagnostic ? `\n${diagnostic}` : ''}`);
   }
 }
 
-export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env = process.env, logStream = 'live' }) {
+export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], cwd, temp, env = process.env, logStream = 'live' }) {
   if (prompt.length > MAX_INLINE_INPUT) throw new Error('Review input exceeds inline budget; structured evidence preparation is required');
   const parent = await realpath(temp), checkout = await realpath(cwd);
   const fromCheckout = relative(checkout, parent);
@@ -340,12 +374,13 @@ export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env 
     throw new Error('Reviewer runtime scratch must be outside the checkout');
   }
   if (presetRunner(preset) === 'agy') {
-    return runAgyReviewer({ preset, prompt, evidenceDir, cwd, parent, env, logStream });
+    return runAgyReviewer({ preset, prompt, evidenceDir, priorIds, cwd, parent, env, logStream });
   }
   const model = env.CODJIFLO_OPUS_MODEL || preset.model;
   if (preset.provider !== 'anthropic' || !model.startsWith(`${preset.provider}/`) || !model.slice(preset.provider.length + 1)) {
     throw new Error('OMP review model must be explicitly provider-qualified and match its preset provider');
   }
+  reviewSchema(priorIds);
   const scratch = await mkdtemp(join(parent, 'review-runtime-'));
   const runtimeEnv = runtimeScratchEnv(scratch);
   const secrets = envSecrets(env);
@@ -360,9 +395,11 @@ export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env 
     await Promise.all([...new Set(Object.values(runtimeEnv))].map(directory => mkdir(directory, { mode: 0o700 })));
     const config = join(scratch, 'config.json');
     const hindsightConfigPath = join(scratch, 'hindsight.json');
+    const contractPath = join(scratch, 'contract.json');
     await Promise.all([
       writeFile(config, JSON.stringify(OMP_REVIEW_CONFIG), { mode: 0o600 }),
       writeFile(hindsightConfigPath, JSON.stringify(HINDSIGHT_DISABLED_CONFIG), { mode: 0o600 }),
+      writeFile(contractPath, JSON.stringify({ priorIds }), { mode: 0o600 }),
     ]);
     // Do not override HOME/OMP data directories or copy credentials: OMP owns
     // shared refresh persistence, usage-aware account selection and retries.
@@ -371,7 +408,7 @@ export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env 
       '--no-extensions', '--no-skills', '--no-rules', '--tools', 'read,grep,glob,find,bash',
       '--model', model, '--thinking', preset.effort, '--max-time', '45m',
       '--config', config, '--extension', fileURLToPath(new URL('./omp-review-extension.mjs', import.meta.url)),
-    ], { cwd, env: reviewerEnv(env, runtimeEnv, hindsightConfigPath), input: prompt, stream: true,
+    ], { cwd, env: reviewerEnv(env, runtimeEnv, hindsightConfigPath, contractPath), input: prompt, stream: true,
       streamOutput: { stdout: chunk => transcript?.write(chunk), stderr: chunk => err.write(chunk) }, timeoutMs: 45 * 60 * 1000 });
   } catch (error) {
     const diagnostic = ompDiagnostics(error.stdout, out.redact);
@@ -383,7 +420,7 @@ export async function runReviewer({ preset, prompt, evidenceDir, cwd, temp, env 
     err.end();
     await rm(scratch, { recursive: true, force: true });
   }
-  try { return parseOmpReview(stdout); }
+  try { return parseOmpReview(stdout, priorIds); }
   catch (error) {
     const diagnostic = ompDiagnostics(stdout, out.redact);
     throw new Error(`${error.message}${diagnostic ? `\n${diagnostic}` : ''}`);

@@ -1,5 +1,5 @@
 import { secretRedactor } from './redaction.mjs';
-import { MAX_ARGS, MAX_LINE, MAX_RESULT_LINES, clip, ndjsonLogFormatter, quote, redactDeep } from './log-format.mjs';
+import { MAX_ARGS, MAX_RESULT_LINES, clip, formatStructuredReview, ndjsonLogFormatter, quote, redactDeep } from './log-format.mjs';
 
 // Renders Antigravity CLI's `--output-format stream-json` NDJSON event stream
 // as a readable transcript for the process log. The raw stream stays the
@@ -37,12 +37,7 @@ function resultLines(result, show) {
   const lines = [];
   const structured = result.structured_output;
   if (structured && typeof structured === 'object' && !Array.isArray(structured)) {
-    const findings = Array.isArray(structured.findings) ? structured.findings : [];
-    lines.push(
-      `▶ structured_output ${show(structured.verdict)} (${findings.length} findings)`,
-      ...quote(show(structured.summary)),
-      ...findings.map(finding => `  │ ${show(finding?.priority)} ${show(finding?.disposition)} ${show(finding?.path)}:${show(finding?.line)} ${clip(show(finding?.title), MAX_LINE)}`),
-    );
+    lines.push(...formatStructuredReview('▶ structured_output', structured, show));
   }
   if (typeof result.error === 'string' && result.error.trim()) {
     lines.push(`agent error (${show(result.status)}):`, ...quote(show(result.error)));
