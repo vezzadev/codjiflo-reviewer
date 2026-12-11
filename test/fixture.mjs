@@ -9,11 +9,14 @@ import { sanitizeGitEnv } from '../src/git-environment.mjs';
 export async function isolatedGitEnv(temp, inherited = process.env) {
   const home = join(temp, 'home');
   const xdg = join(home, '.config');
+  const xdgCache = join(home, '.cache');
   await mkdir(xdg, { recursive: true, mode: 0o700 });
+  await mkdir(xdgCache, { recursive: true, mode: 0o700 });
   const gitConfig = join(home, '.gitconfig');
   await writeFile(gitConfig, '');
   const env = sanitizeGitEnv(inherited);
-  return { ...env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  delete env.CODJIFLO_GIT_CACHE_DIR;
+  return { ...env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, XDG_CACHE_HOME: xdgCache, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 }
 
 async function setHeadPrompt({ repo, temp, promptPath, hostPromptDirectory, hostPrompt, headPrompt, headPromptType }) {
