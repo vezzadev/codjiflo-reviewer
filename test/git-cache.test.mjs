@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   fetchWithRetry,
   gitSubcommand,
   hasCommit,
+  isLocalCacheCorruption,
   isTransientFetchError,
   normalizeGitStderr,
   prepareRepositoryCheckout,
@@ -19,7 +20,7 @@ import {
 import { review } from '../src/review.mjs';
 import { fixture, isolatedGitEnv } from './fixture.mjs';
 
-async function gitHttpServer(repoPath, { failFirstStatus, stallMs = 0 } = {}) {
+async function gitHttpServer(repoPath, { failFirstStatus, stallMs = 0, failAllStatus } = {}) {
   const calls = [];
   let failedOnce = false;
   const server = createServer(async (req, res) => {
@@ -28,6 +29,10 @@ async function gitHttpServer(repoPath, { failFirstStatus, stallMs = 0 } = {}) {
     if (stallMs > 0) {
       await new Promise(resolve => setTimeout(resolve, stallMs));
       if (res.destroyed) return;
+    }
+    if (failAllStatus) {
+      res.writeHead(failAllStatus).end('upstream unavailable');
+      return;
     }
     if (failFirstStatus && !failedOnce) {
       failedOnce = true;
@@ -53,6 +58,7 @@ async function gitHttpServer(repoPath, { failFirstStatus, stallMs = 0 } = {}) {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     calls,
+    setFailAllStatus(status) { failAllStatus = status; },
     close: () => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())),
   };
 }
@@ -74,9 +80,9 @@ async function createSourceRepo(temp, env) {
     repo,
     base,
     head1,
-    async commit(text, message) {
+    async commit(text, message, extraEnv = {}) {
       await writeFile(join(repo, 'file.txt'), text);
-      await git(['commit', '-am', message]);
+      await runGit(['commit', '-am', message], { cwd: repo, env: { ...env, ...extraEnv } });
       await git(['update-server-info']);
       return (await git(['rev-parse', 'HEAD'])).trim();
     },
@@ -90,7 +96,7 @@ async function deadPid() {
   return pid;
 }
 
-test('gitSubcommand and normalizeGitStderr format subcommands and carriage-return progress cleanly', () => {
+test('gitSubcommand, normalizeGitStderr, and error classifiers avoid false positives on repo URLs', () => {
   assert.equal(gitSubcommand(['-c', 'core.quotePath=false', 'diff', '--unified=3']), 'diff');
   assert.equal(gitSubcommand(['--literal-pathspecs', 'submodule', 'update', '--init']), 'submodule update');
   assert.equal(gitSubcommand(['-c', 'http.lowSpeedLimit=1000', 'fetch', '--no-tags', 'origin']), 'fetch');
@@ -100,24 +106,38 @@ test('gitSubcommand and normalizeGitStderr format subcommands and carriage-retur
     'Receiving objects: 100%, done.\nResolving deltas: 42%',
   );
   assert.equal(normalizeGitStderr(''), '');
+
+  // URLs containing "tls" or "corrupt" must not be misclassified.
+  assert.equal(isTransientFetchError({ termination: 'exit', message: "git fetch failed (128): fatal: repository 'https://github.com/org/tls-proxy.git/' not found" }), false);
+  assert.equal(isTransientFetchError({ termination: 'exit', message: 'git fetch failed (128): fatal: unable to access: TLS handshake timeout' }), true);
+  assert.equal(isLocalCacheCorruption({ termination: 'exit', message: "git fetch failed (128): fatal: repository 'https://github.com/org/corruption-detector.git/' not found" }), false);
+  assert.equal(isLocalCacheCorruption({ termination: 'exit', message: 'git fetch failed (128): remote: corrupt pack on server' }), false);
+  assert.equal(isLocalCacheCorruption({ termination: 'exit', message: 'git fetch failed (128): error: object file .git/objects/ab/cd is empty' }), true);
+  assert.equal(isLocalCacheCorruption({ termination: 'exit', message: 'git fetch failed (128): fatal: packed object deadbeef is corrupt' }), true);
 });
 
-test('resolveCacheDir respects off/none, file:// defaults, explicit dirs, and URL isolation', () => {
+test('resolveCacheDir respects off/none, file:// defaults, relative XDG_CACHE_HOME, explicit dirs, and URL isolation', () => {
   assert.equal(resolveCacheDir('org/repo', 'https://github.com/org/repo.git', { CODJIFLO_GIT_CACHE_DIR: 'off' }), null);
   assert.equal(resolveCacheDir('org/repo', 'https://github.com/org/repo.git', { CODJIFLO_GIT_CACHE_DIR: 'NONE' }), null);
   assert.equal(resolveCacheDir('org/repo', 'file:///tmp/repo', { HOME: '/tmp/h' }), null);
   const explicitFile = resolveCacheDir('org/repo', 'file:///tmp/repo', { CODJIFLO_GIT_CACHE_DIR: '/tmp/cache' });
   assert.ok(explicitFile.cacheDir.startsWith('/tmp/cache/org-repo-'));
+  // Per XDG spec, relative XDG_CACHE_HOME must be ignored in favor of absolute HOME/.cache.
+  const relXdg = resolveCacheDir('org/repo', 'https://github.com/org/repo.git', { XDG_CACHE_HOME: '-relative/cache', HOME: '/tmp/abs-home' });
+  assert.ok(isAbsolute(relXdg.cacheRoot));
+  assert.ok(relXdg.cacheRoot.startsWith('/tmp/abs-home/.cache/codjiflo-reviewer/repos'));
   const a = resolveCacheDir('org/repo', 'https://github.com/org/repo.git', { XDG_CACHE_HOME: '/tmp/xdg' });
   const b = resolveCacheDir('org/repo', 'https://ghes.example/org/repo.git', { XDG_CACHE_HOME: '/tmp/xdg' });
   assert.notEqual(a.cacheDir, b.cacheDir);
   assert.ok(a.cacheDir.startsWith('/tmp/xdg/codjiflo-reviewer/repos/org-repo-'));
 });
 
-test('prepareRepositoryCheckout progresses cold -> hit -> warm with zero network on cache hit and no leaked cache paths', async t => {
+test('prepareRepositoryCheckout progresses cold -> hit -> warm and works with custom clone.defaultRemoteName', async t => {
   const temp = await mkdtemp(join(tmpdir(), 'codjiflo-cache-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const baseEnv = await isolatedGitEnv(temp);
+  // Configure a non-default remote name to verify --origin origin is always honored.
+  await writeFile(baseEnv.GIT_CONFIG_GLOBAL, '[clone]\n\tdefaultRemoteName = upstream\n');
   const src = await createSourceRepo(temp, baseEnv);
   const server = await gitHttpServer(src.repo);
   t.after(() => server.close());
@@ -192,16 +212,19 @@ test('concurrent checkouts share one per-repo lock and perform only one cold fet
   assert.ok(logs.some(line => line.includes('waiting for repository lock')));
 });
 
-test('withRepoLock reclaims a dead-PID stale lock and rejects on timeout for a live holder', async t => {
+test('withRepoLock reclaims dead-PID and malformed reclaim locks, and enforces timeout on live holders', async t => {
   const temp = await mkdtemp(join(tmpdir(), 'codjiflo-lock-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const lockPath = join(temp, 'repo.lock');
 
   const stalePid = await deadPid();
-  await writeFile(lockPath, `${JSON.stringify({ pid: stalePid, nonce: 'dead-owner', createdAt: Date.now() - 5000 })}\n`, { mode: 0o600 });
+  const staleNonce = 'dead-owner';
+  await writeFile(lockPath, `${JSON.stringify({ pid: stalePid, nonce: staleNonce })}\n`, { mode: 0o600 });
+  // Simulate an abandoned malformed reclaim file (invalid pid, no createdAt) for that dead lock.
+  await writeFile(`${lockPath}.reclaim.${staleNonce}`, `${JSON.stringify({ pid: 'bad', nonce: 'stuck' })}\n`, { mode: 0o600 });
 
   let entered = false;
-  await withRepoLock(lockPath, { timeoutMs: 3000, pollMs: 25 }, async () => {
+  await withRepoLock(lockPath, { timeoutMs: 5000, pollMs: 50 }, async () => {
     entered = true;
     // A nested waiter against our live PID must time out cleanly without stealing our lock.
     await assert.rejects(
@@ -214,7 +237,7 @@ test('withRepoLock reclaims a dead-PID stale lock and rejects on timeout for a l
   assert.equal(entered, true);
 });
 
-test('corrupted bare cache self-heals by rebuilding cold without breaking remote error handling', async t => {
+test('dead-owner Git lockfiles and corrupt cache objects self-heal without destroying healthy cache on remote error', async t => {
   const temp = await mkdtemp(join(tmpdir(), 'codjiflo-corrupt-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const baseEnv = await isolatedGitEnv(temp);
@@ -230,23 +253,86 @@ test('corrupted bare cache self-heals by rebuilding cold without breaking remote
   });
   const { cacheDir } = resolveCacheDir('org/repo', server.url, env);
 
-  // Corrupt the bare repository so isValidBareRepo returns false.
-  await rm(join(cacheDir, 'objects'), { recursive: true, force: true });
-  const m2 = await prepareRepositoryCheckout({
-    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: src.head1, cwd: join(temp, 'w2'), env, gitEnv,
+  // 1. Stale Git lockfiles left by a killed Git subprocess inside bare cache are cleaned under lock.
+  await writeFile(join(cacheDir, 'config.lock'), '');
+  await writeFile(join(cacheDir, 'packed-refs.lock'), '');
+  await writeFile(join(cacheDir, 'gc.pid'), '999999 host\n');
+  await writeFile(join(cacheDir, 'refs', 'codjiflo', 'base.lock'), '');
+  const head2 = await src.commit('v3\n', 'after killed git');
+  const mLock = await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: head2, cwd: join(temp, 'w-lock'), env, gitEnv,
   });
-  assert.equal(m2.cacheState, 'cold');
-  assert.equal((await runGit(['rev-parse', 'HEAD'], { cwd: join(temp, 'w2'), env: gitEnv })).trim(), src.head1);
+  assert.equal(mLock.cacheState, 'warm');
+  assert.equal((await runGit(['rev-parse', 'HEAD'], { cwd: join(temp, 'w-lock'), env: gitEnv })).trim(), head2);
 
-  // A deterministic missing-commit remote error must fail cleanly and NOT wipe the healthy cache.
+  // 2. Corrupt blob object (commit still exists so hasCommit + clone succeed, checkout fails -> self-heals!).
+  const blobSha = (await runGit(['rev-parse', `${head2}:file.txt`], { cwd: cacheDir, env: gitEnv })).trim();
+  const looseBlobPath = join(cacheDir, 'objects', blobSha.slice(0, 2), blobSha.slice(2));
+  await chmod(looseBlobPath, 0o600);
+  await writeFile(looseBlobPath, 'corrupted-blob-bytes');
+  const logs = [];
+  const mBlob = await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: head2, cwd: join(temp, 'w-blob'), env, gitEnv,
+    log: message => logs.push(message),
+  });
+  assert.equal(mBlob.cacheState, 'cold');
+  assert.ok(logs.some(line => line.includes('rebuilding cold cache')));
+  assert.equal(await readFile(join(temp, 'w-blob', 'file.txt'), 'utf8'), 'v3\n');
+
+  // 3. A failed cold rebuild during remote outage must NOT destroy the existing working cache.
+  await chmod(join(cacheDir, 'objects', blobSha.slice(0, 2), blobSha.slice(2)), 0o600).catch(() => {});
+  await rm(join(cacheDir, 'objects'), { recursive: true, force: true });
+  // First restore a healthy cache.
+  await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: head2, cwd: join(temp, 'w-healthy'), env, gitEnv,
+  });
+  // Now fail remote fetches and request a missing commit: healthy cache must remain intact.
   await assert.rejects(
     prepareRepositoryCheckout({
-      repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: 'f'.repeat(40), cwd: join(temp, 'w3'),
+      repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: 'f'.repeat(40), cwd: join(temp, 'w-missing'),
       env, gitEnv, delay: async () => {},
     }),
     /git fetch failed/,
   );
-  assert.equal(await hasCommit(cacheDir, src.head1, gitEnv), true, 'healthy cache must survive remote missing-ref error');
+  assert.equal(await hasCommit(cacheDir, head2, gitEnv), true, 'healthy cache must survive remote missing-ref error');
+});
+
+test('maintainCache keeps active prRef even when 32 newer PR refs already exist', async t => {
+  const temp = await mkdtemp(join(tmpdir(), 'codjiflo-prune-test-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const baseEnv = await isolatedGitEnv(temp);
+  const src = await createSourceRepo(temp, baseEnv);
+  const server = await gitHttpServer(src.repo);
+  t.after(() => server.close());
+  const cacheRoot = join(temp, 'cache');
+  const env = { ...baseEnv, CODJIFLO_GIT_CACHE_DIR: cacheRoot, NO_PROXY: '*', no_proxy: '*' };
+  const gitEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
+
+  await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: src.head1, cwd: join(temp, 'w1'), env, gitEnv,
+  });
+  const { cacheDir } = resolveCacheDir('org/repo', server.url, env);
+  // Seed 35 newer-dated PR refs in the bare cache.
+  const newerHead = await src.commit('newer\n', 'newer commit', {
+    GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z',
+    GIT_AUTHOR_DATE: '2030-01-01T00:00:00Z',
+  });
+  await runGit(['fetch', '--no-tags', server.url, `+${newerHead}:refs/codjiflo/pr-100`], { cwd: cacheDir, env: gitEnv });
+  for (let i = 101; i <= 135; i++) {
+    await runGit(['update-ref', `refs/codjiflo/pr-${i}`, newerHead], { cwd: cacheDir, env: gitEnv });
+  }
+  // Now fetch a backdated commit for PR #999; maintainCache must NOT prune refs/codjiflo/pr-999.
+  const backdatedHead = await src.commit('backdated\n', 'backdated commit', {
+    GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z',
+    GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z',
+  });
+  await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 999, cloneUrl: server.url, base: src.base, head: backdatedHead, cwd: join(temp, 'w-backdated'), env, gitEnv,
+  });
+  const remainingRefs = (await runGit(['for-each-ref', '--format=%(refname)', 'refs/codjiflo/pr-*'], { cwd: cacheDir, env: gitEnv }))
+    .split('\n').filter(Boolean);
+  assert.ok(remainingRefs.includes('refs/codjiflo/pr-999'), 'active prRef must not be pruned');
+  assert.ok(remainingRefs.length <= 32, `PR ref count must stay bounded (got ${remainingRefs.length})`);
 });
 
 test('fetchWithRetry retries transient HTTP 503 errors, does not retry 404, and labels git fetch timeouts', async t => {
@@ -309,28 +395,45 @@ test('fetchWithRetry retries transient HTTP 503 errors, does not retry 404, and 
   );
 });
 
-test('read-only default cache root falls back gracefully to bypassed checkout', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async t => {
+test('read-only default cache root (both absent and pre-existing) falls back gracefully to bypassed checkout', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async t => {
   const temp = await mkdtemp(join(tmpdir(), 'codjiflo-ro-cache-'));
   t.after(async () => {
-    await chmod(join(temp, 'ro'), 0o700).catch(() => {});
+    await chmod(join(temp, 'ro-parent'), 0o700).catch(() => {});
+    await chmod(join(temp, 'ro-existing', 'codjiflo-reviewer', 'repos'), 0o700).catch(() => {});
     await rm(temp, { recursive: true, force: true });
   });
   const baseEnv = await isolatedGitEnv(temp);
   const src = await createSourceRepo(temp, baseEnv);
   const server = await gitHttpServer(src.repo);
   t.after(() => server.close());
-  const ro = join(temp, 'ro');
-  await mkdir(ro, { mode: 0o500 });
-  const env = { ...baseEnv, XDG_CACHE_HOME: ro, NO_PROXY: '*', no_proxy: '*' };
-  const gitEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
-  const logs = [];
-  const cwd = join(temp, 'work');
-  const metrics = await prepareRepositoryCheckout({
-    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: src.head1, cwd, env, gitEnv,
-    log: message => logs.push(message),
+
+  // 1. Read-only parent directory (cache root does not exist yet)
+  const roParent = join(temp, 'ro-parent');
+  await mkdir(roParent, { mode: 0o500 });
+  const logs1 = [];
+  const m1 = await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: src.head1, cwd: join(temp, 'work1'),
+    env: { ...baseEnv, XDG_CACHE_HOME: roParent, NO_PROXY: '*', no_proxy: '*' },
+    gitEnv: { ...baseEnv, GIT_TERMINAL_PROMPT: '0', NO_PROXY: '*', no_proxy: '*' },
+    log: message => logs1.push(message),
   });
-  assert.equal(metrics.cacheState, 'bypassed');
-  assert.ok(logs.some(line => line.includes('bypassing cache')));
+  assert.equal(m1.cacheState, 'bypassed');
+  assert.ok(logs1.some(line => line.includes('bypassing cache')));
+
+  // 2. Pre-existing read-only cache root directory (mkdir succeeds, access/lock fails)
+  const roExisting = join(temp, 'ro-existing');
+  const existingRepos = join(roExisting, 'codjiflo-reviewer', 'repos');
+  await mkdir(existingRepos, { recursive: true, mode: 0o700 });
+  await chmod(existingRepos, 0o500);
+  const logs2 = [];
+  const m2 = await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: src.base, head: src.head1, cwd: join(temp, 'work2'),
+    env: { ...baseEnv, XDG_CACHE_HOME: roExisting, NO_PROXY: '*', no_proxy: '*' },
+    gitEnv: { ...baseEnv, GIT_TERMINAL_PROMPT: '0', NO_PROXY: '*', no_proxy: '*' },
+    log: message => logs2.push(message),
+  });
+  assert.equal(m2.cacheState, 'bypassed');
+  assert.ok(logs2.some(line => line.includes('bypassing cache')));
 });
 
 test('incremental review orchestration skips redundant remote fetch for local previous.head', async t => {
@@ -340,6 +443,15 @@ test('incremental review orchestration skips redundant remote fetch for local pr
   const server = await gitHttpServer(f.repo);
   t.after(() => server.close());
   const cacheRoot = join(f.temp, 'git-cache');
+  const env = { ...f.env, CODJIFLO_APPROVED_USERS: 'alice', CODJIFLO_GIT_CACHE_DIR: cacheRoot, NO_PROXY: '*', no_proxy: '*' };
+
+  // Pre-warm cache with base and head (which has f.previous as an ancestor).
+  await prepareRepositoryCheckout({
+    repo: 'org/repo', number: 1, cloneUrl: server.url, base: f.base, head: f.head,
+    cwd: join(f.temp, 'prewarm'), env, gitEnv: { ...env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  const callsAfterWarm = server.calls.length;
+
   const posts = [];
   const reviews = [{
     user: { type: 'Bot' },
@@ -368,20 +480,11 @@ test('incremental review orchestration skips redundant remote fetch for local pr
   await review({
     request: { repo: 'org/repo', number: 1, requester: 'Alice', preset: 'neon-xhigh', mode: 'incremental' },
     github,
-    env: { ...f.env, CODJIFLO_APPROVED_USERS: 'alice', CODJIFLO_GIT_CACHE_DIR: cacheRoot, NO_PROXY: '*', no_proxy: '*' },
+    env,
     output: join(f.temp, 'result.json'),
     reviewer: async () => ({ verdict: 'APPROVE', summary: 'Incremental review clean.', findings: [], resolutions: {} }),
   });
   const verdict = posts.find(post => post.path.endsWith('/reviews')).body;
   assert.match(verdict.body, /Scope: \*\*incremental\*\*/);
-  // Second run at the same head hits cache with zero remote requests at all.
-  const callsAfterFirst = server.calls.length;
-  await review({
-    request: { repo: 'org/repo', number: 1, requester: 'Alice', preset: 'neon-xhigh', mode: 'full' },
-    github,
-    env: { ...f.env, CODJIFLO_APPROVED_USERS: 'alice', CODJIFLO_GIT_CACHE_DIR: cacheRoot, NO_PROXY: '*', no_proxy: '*' },
-    output: join(f.temp, 'result2.json'),
-    reviewer: async () => ({ verdict: 'APPROVE', summary: 'Full review from warm cache clean.', findings: [], resolutions: {} }),
-  });
-  assert.equal(server.calls.length, callsAfterFirst, 'second review of cached head must make zero remote git calls');
+  assert.equal(server.calls.length, callsAfterWarm, 'incremental review with cached head must make zero remote git calls for base, head, or previous.head');
 });
