@@ -121,7 +121,11 @@ jobs:
       - name: Review pull request
         id: review
         shell: bash
-        run: node bin/codjiflo-reviewer.mjs --repo "$REPOSITORY" --comment "$COMMENT_ID" --output "$RUNNER_TEMP/codjiflo-result-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+        run: |
+          if [ -n "$CODJIFLO_GIT_CACHE_DIR_VAR" ]; then
+            export CODJIFLO_GIT_CACHE_DIR="$CODJIFLO_GIT_CACHE_DIR_VAR"
+          fi
+          node bin/codjiflo-reviewer.mjs --repo "$REPOSITORY" --comment "$COMMENT_ID" --output "$RUNNER_TEMP/codjiflo-result-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
         env:
           REPOSITORY: ${{ inputs.repository }}
           COMMENT_ID: ${{ inputs.comment-id }}
@@ -129,6 +133,7 @@ jobs:
           CODJIFLO_APPROVED_USERS: ${{ vars.CODJIFLO_APPROVED_USERS }}
           CODJIFLO_NEON_MODEL: ${{ vars.CODJIFLO_NEON_MODEL }}
           CODJIFLO_OPUS_MODEL: ${{ vars.CODJIFLO_OPUS_MODEL }}
+          CODJIFLO_GIT_CACHE_DIR_VAR: ${{ vars.CODJIFLO_GIT_CACHE_DIR }}
           CODJIFLO_SOURCE_SUBMODULES: ${{ needs.gate.outputs.source-submodules }}
           CODJIFLO_LOG_STREAM: ${{ needs.gate.outputs.visibility == 'public' && 'live' || 'withheld' }}
       # Artifacts of this public repository are public: retain public reviews only.

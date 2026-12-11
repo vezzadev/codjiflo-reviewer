@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { PRESETS, isApproved } from './commands.mjs';
 import { filesFromApi, inlineComment } from './diff.mjs';
 import { reviewInput } from './evidence.mjs';
-import { runProcess, runReviewer } from './runner.mjs';
+import { runReviewer } from './runner.mjs';
+import { fetchWithRetry, hasCommit, prepareRepositoryCheckout, runGit } from './git-cache.mjs';
 import { publishReview, reportPublicationFailure, workflowRunUrl, validateReviewBody } from './publication.mjs';
 import { sanitizeGitEnv } from './git-environment.mjs';
 import { FINDING_FIELDS, validFinding, latestCheckpoint, getCheckpointSnapshot } from './checkpoints.mjs';
@@ -135,11 +136,12 @@ export async function review({ request, github, env = process.env, reviewer = ru
     for (const name of Object.keys(reviewEnv)) {
       if (['GITHUB_TOKEN', 'GH_TOKEN'].includes(name.toUpperCase())) delete reviewEnv[name];
     }
-    const git = args => runProcess('git', args, { cwd, env: gitEnv, timeoutMs: 5 * 60 * 1000 });
-    await runProcess('git', ['init', cwd], { env: gitEnv, timeoutMs: 5 * 60 * 1000 });
-    await git(['remote', 'add', 'origin', cloneUrl]);
-    await git(['fetch', '--no-tags', 'origin', base, head]);
-    await git(['checkout', '--detach', head]);
+    const git = args => runGit(args, { cwd, env: gitEnv, timeoutMs: 5 * 60 * 1000 });
+    const checkout = await prepareRepositoryCheckout({
+      repo: request.repo, number: request.number, cloneUrl, base, head, cwd, env, gitEnv,
+      log: message => console.log(message),
+    });
+    console.log(`Git checkout prepared (cache=${checkout.cacheState}, fetch=${checkout.fetchMs}ms, clone=${checkout.cloneMs}ms, checkout=${checkout.checkoutMs}ms)`);
     const mergeBase = (await git(['merge-base', base, head])).trim();
     const currentPromptBlob = await repositoryPromptBlob(git, head);
     if (dependencies.length) {
@@ -165,7 +167,12 @@ export async function review({ request, github, env = process.env, reviewer = ru
       if (fallbackReason) reason = fallbackReason;
       if (previous && previous.head !== head) {
         try {
-          await git(['fetch', '--no-tags', 'origin', previous.head]);
+          if (!(await hasCommit(cwd, previous.head, gitEnv))) {
+            await fetchWithRetry({
+              cwd, env: gitEnv, remote: 'origin', refspecs: [previous.head], cloneUrl,
+              log: message => console.log(message),
+            });
+          }
           if ((await git(['merge-base', previous.head, head])).trim() === previous.head) {
             if (await repositoryPromptBlob(git, previous.head) !== currentPromptBlob) {
               reason = 'repository review instructions changed since the previous completed review';

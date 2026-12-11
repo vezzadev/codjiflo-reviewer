@@ -134,6 +134,8 @@ Concurrent preparation waits up to 30 seconds for a live lock owner, then checks
 
 Each self-hosted runner process executes one job at a time, and all reviewed repositories share this repository's runner pool. To allow more simultaneous reviews, register additional runners here with the `codjiflo-reviewer` label and separate installation/work directories and services. They may share a machine, subject to its resources and the provider account's quotas. The per-PR concurrency group still serializes reviews of the same PR. `strategy.max-parallel` applies to matrix jobs and does not control this workflow.
 
+Runners sharing a machine also share a per-repository bare Git object cache under `${XDG_CACHE_HOME:-$HOME/.cache}/codjiflo-reviewer/repos` (override with the `CODJIFLO_GIT_CACHE_DIR` Actions variable or runner/local environment variable, or set it to `off` to bypass; when `flock` is unavailable, caching is bypassed automatically). Each cache directory is keyed by remote URL, guarded by OS kernel `flock` locks that release automatically if a process exits or is killed, stores no credentials or remote URLs, and populates each review's disposable checkout via `git clone --local` so concurrent and incremental reviews fetch only missing commits instead of re-downloading full history. Clear the cache directory at any time to rebuild cold.
+
 ## Incremental review and commit-pinned publication
 
 Incremental is the default. Completed reviews publish a v4 checkpoint with their outstanding findings:
