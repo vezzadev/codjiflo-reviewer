@@ -1,22 +1,6 @@
 import { open, readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 
-export function isValidPid(pid) {
-  return Number.isSafeInteger(pid) && pid > 0 && pid <= 2147483647;
-}
-
-export function pidLiveness(pid) {
-  if (!isValidPid(pid)) return 'invalid';
-  try {
-    process.kill(pid, 0);
-    return 'alive';
-  } catch (error) {
-    if (error.code === 'ESRCH') return 'dead';
-    if (error.code === 'EPERM') return 'alive';
-    throw error;
-  }
-}
-
 // A dead/unidentified owner requires operator intervention: never steal a lock.
 export async function acquireLock(lock, {
   label = 'SolidWorks docs preparation',
@@ -46,21 +30,26 @@ export async function acquireLock(lock, {
     }
     const match = contents.match(/^pid=([1-9]\d*)\n$/);
     const pid = match && Number(match[1]);
-    if (!isValidPid(pid)) {
+    if (!Number.isSafeInteger(pid) || pid > 2147483647) {
       // open('wx') and writing the PID are separate operations.
       unidentifiedSince ??= performance.now();
       if (performance.now() - unidentifiedSince >= 1000) throw stale();
     } else {
       unidentifiedSince = undefined;
-      if (pidLiveness(pid) === 'dead') {
-        // The previous owner may have released and exited after our read.
-        try {
-          if (await readFile(lock, 'utf8') !== contents) continue;
-        } catch (readError) {
-          if (readError.code === 'ENOENT') continue;
-          throw readError;
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if (error.code === 'ESRCH') {
+          // The previous owner may have released and exited after our read.
+          try {
+            if (await readFile(lock, 'utf8') !== contents) continue;
+          } catch (readError) {
+            if (readError.code === 'ENOENT') continue;
+            throw readError;
+          }
+          throw stale();
         }
-        throw stale();
+        if (error.code !== 'EPERM') throw error;
       }
     }
     if (!waiting) {

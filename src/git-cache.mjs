@@ -1,25 +1,23 @@
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, link, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { isValidPid, pidLiveness } from './file-lock.mjs';
 import { runProcess } from './runner.mjs';
 
 const DEFAULT_FETCH_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_LOCAL_TIMEOUT_MS = 5 * 60 * 1000;
-const DEFAULT_LOCK_POLL_MS = 200;
 const DEFAULT_FETCH_ATTEMPTS = 2;
 const MAX_CACHED_PR_REFS = 32;
 const REPACK_PACK_THRESHOLD = 40;
-const RECLAIM_STALE_MS = 2000;
+const FLOCK_CONFLICT_EXIT = 75;
 const HTTP_LOW_SPEED_LIMIT = '1000';
 const HTTP_LOW_SPEED_TIME = '120';
 
 const FLAGS_WITH_VALUE = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix']);
 const CACHE_ACCESS_BYPASS_CODES = new Set(['EACCES', 'EROFS', 'EPERM']);
-const HARDLINK_UNSUPPORTED_CODES = new Set(['EPERM', 'EOPNOTSUPP', 'ENOTSUP', 'EXDEV']);
 const TOP_LEVEL_GIT_LOCKS = ['config.lock', 'packed-refs.lock', 'HEAD.lock', 'shallow.lock', 'gc.pid'];
 
 const TRANSIENT_FETCH_ERROR = new RegExp([
@@ -53,8 +51,9 @@ const LOCAL_CACHE_CORRUPTION = new RegExp([
   'non-monotonic index',
   'bad index version',
   'packfile .* cannot be accessed',
-  'packed object .* is corrupt',
+  '(?:packed|loose) object .* is corrupt',
   '(?:corrupt|broken) (?:loose object|pack|packfile|index|commit|tree|blob)',
+  'sha1 mismatch',
   'inflate: data stream error',
   'incorrect data check',
   'invalid sha1 pointer',
@@ -62,6 +61,7 @@ const LOCAL_CACHE_CORRUPTION = new RegExp([
   'could not lock config file',
 ].join('|'), 'i');
 
+const CACHE_ACCESS_DENIED_MESSAGE = /permission denied|eacces|read-only file system|erofs/i;
 const NON_CACHE_LOCAL_ERROR = /no space left on device|enospc|permission denied|eacces|read-only file system|erofs/i;
 
 export function gitSubcommand(args) {
@@ -92,21 +92,35 @@ export function normalizeGitStderr(text) {
   return lines.join('\n').slice(-2000);
 }
 
+function formatGitError(error, args, timeoutMs) {
+  const subcommand = gitSubcommand(args);
+  const label = subcommand ? `git ${subcommand}` : 'git';
+  const colon = error.message.indexOf(': ');
+  const detail = colon >= 0 ? normalizeGitStderr(error.message.slice(colon + 2)) : '';
+  const suffix = detail ? `: ${detail}` : '';
+  if (error.termination === 'timeout') {
+    error.message = `${label} timed out after ${timeoutMs}ms${suffix}`;
+  } else if (error.termination === 'exit' || error.termination === 'signal') {
+    error.message = `${label} failed (${error.signal ?? error.exitCode})${suffix}`;
+  }
+  return error;
+}
+
 export async function runGit(args, options = {}) {
   try {
     return await runProcess('git', args, options);
   } catch (error) {
-    const subcommand = gitSubcommand(args);
-    const label = subcommand ? `git ${subcommand}` : 'git';
-    const colon = error.message.indexOf(': ');
-    const detail = colon >= 0 ? normalizeGitStderr(error.message.slice(colon + 2)) : '';
-    const suffix = detail ? `: ${detail}` : '';
-    if (error.termination === 'timeout') {
-      error.message = `${label} timed out after ${options.timeoutMs}ms${suffix}`;
-    } else if (error.termination === 'exit' || error.termination === 'signal') {
-      error.message = `${label} failed (${error.signal ?? error.exitCode})${suffix}`;
-    }
-    throw error;
+    throw formatGitError(error, args, options.timeoutMs);
+  }
+}
+
+// Wrap cache-touching git subprocesses in a kernel flock so a detached git child that
+// outlives a SIGKILLed Node process still holds opLockPath until it exits.
+async function runCacheGit(opLockPath, args, options = {}) {
+  try {
+    return await runProcess('flock', ['-x', opLockPath, 'git', ...args], options);
+  } catch (error) {
+    throw formatGitError(error, args, options.timeoutMs);
   }
 }
 
@@ -143,6 +157,7 @@ export async function fetchWithRetry({
   refspecs,
   cloneUrl = '',
   extraConfig = [],
+  opLockPath,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   maxAttempts = DEFAULT_FETCH_ATTEMPTS,
   delay = sleep,
@@ -151,10 +166,13 @@ export async function fetchWithRetry({
   const httpFlags = /^https?:\/\//i.test(cloneUrl)
     ? ['-c', `http.lowSpeedLimit=${HTTP_LOW_SPEED_LIMIT}`, '-c', `http.lowSpeedTime=${HTTP_LOW_SPEED_TIME}`]
     : [];
-  const args = [...extraConfig, ...httpFlags, 'fetch', '--no-tags', '--progress', remote, ...refspecs];
+  const args = [...extraConfig, ...httpFlags, 'fetch', '--no-tags', remote, ...refspecs];
+  const execGit = opLockPath
+    ? () => runCacheGit(opLockPath, args, { cwd, env, timeoutMs })
+    : () => runGit(args, { cwd, env, timeoutMs });
   for (let attempt = 1; ; attempt++) {
     try {
-      return await runGit(args, { cwd, env, timeoutMs });
+      return await execGit();
     } catch (error) {
       if (attempt >= maxAttempts || !isTransientFetchError(error)) throw error;
       log(`Git fetch attempt ${attempt}/${maxAttempts} failed (${error.termination}); retrying`);
@@ -192,172 +210,89 @@ export function resolveCacheDir(repo, cloneUrl, env = process.env) {
   const hash = createHash('sha256').update(cloneUrl).digest('hex').slice(0, 16);
   const key = `${slug}-${hash}`;
   return {
+    key,
     cacheRoot,
     cacheDir: join(cacheRoot, `${key}.git`),
     lockPath: join(cacheRoot, `${key}.lock`),
+    opLockPath: join(cacheRoot, `${key}.op.lock`),
   };
 }
 
-async function createLockExclusive(lockPath, content) {
-  const handle = await open(lockPath, 'wx', 0o600);
-  try {
-    await handle.writeFile(content, 'utf8');
-  } catch (error) {
-    await handle.close().catch(() => {});
-    await unlink(lockPath).catch(() => {});
-    throw error;
-  }
-  await handle.close();
+function flockTimeoutArg(timeoutMs) {
+  return String(Math.max(0.01, timeoutMs / 1000));
 }
 
-async function createLockFile(lockPath, payload) {
-  const content = `${JSON.stringify(payload)}\n`;
-  if (process.platform === 'win32') {
-    await createLockExclusive(lockPath, content);
-    return;
-  }
-  const tmpPath = `${lockPath}.${process.pid}.${payload.nonce}.tmp`;
-  await writeFile(tmpPath, content, { mode: 0o600 });
-  try {
-    await link(tmpPath, lockPath);
-  } catch (error) {
-    if (HARDLINK_UNSUPPORTED_CODES.has(error.code)) {
-      await createLockExclusive(lockPath, content);
-      return;
-    }
-    throw error;
-  } finally {
-    await unlink(tmpPath).catch(() => {});
-  }
-}
-
-async function readLockRecord(lockPath) {
-  let info;
-  let raw;
-  try {
-    [info, raw] = await Promise.all([stat(lockPath), readFile(lockPath, 'utf8')]);
-  } catch (error) {
-    if (error.code === 'ENOENT') return { state: 'missing' };
-    throw error;
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !isValidPid(parsed.pid)
-        || typeof parsed.nonce !== 'string' || !/^[A-Za-z0-9-]+$/.test(parsed.nonce)) {
-      return { state: 'invalid', raw, identity: `ino-${info.ino}` };
-    }
-    return { state: 'valid', pid: parsed.pid, nonce: parsed.nonce, raw, identity: parsed.nonce };
-  } catch {
-    return { state: 'invalid', raw, identity: `ino-${info.ino}` };
-  }
-}
-
-async function releaseOwnedLock(lockPath, nonce) {
-  const record = await readLockRecord(lockPath).catch(() => ({ state: 'missing' }));
-  if (record.state !== 'valid' || record.nonce !== nonce) return;
-  await unlink(lockPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
-}
-
-async function tryReclaimStaleLock(lockPath, staleRecord, staleReclaimObserved) {
-  // Scope the reclaim lock to this specific dead lock's identity so it can never collide with a newer live lock.
-  const reclaimPath = `${lockPath}.reclaim.${staleRecord.identity}`;
-  const reclaimPayload = { pid: process.pid, nonce: randomUUID() };
-  try {
-    await createLockFile(reclaimPath, reclaimPayload);
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const holder = await readLockRecord(reclaimPath);
-    if (holder.state === 'missing') {
-      staleReclaimObserved.delete(reclaimPath);
-      return false;
-    }
-    if (holder.state === 'valid' && pidLiveness(holder.pid) === 'alive') {
-      staleReclaimObserved.delete(reclaimPath);
-      return false;
-    }
-    const observed = staleReclaimObserved.get(reclaimPath);
-    if (!observed || observed.raw !== holder.raw) {
-      staleReclaimObserved.set(reclaimPath, { raw: holder.raw, since: performance.now() });
-      return false;
-    }
-    if (performance.now() - observed.since < RECLAIM_STALE_MS) return false;
-    // Re-verify both the stale reclaim holder and the underlying stale lock before removing the abandoned reclaim file.
-    const [recheckHolder, recheckLock] = await Promise.all([readLockRecord(reclaimPath), readLockRecord(lockPath)]);
-    if (recheckHolder.state !== 'missing' && recheckHolder.raw === holder.raw
-        && (recheckHolder.state !== 'valid' || pidLiveness(recheckHolder.pid) !== 'alive')
-        && recheckLock.state !== 'missing' && recheckLock.raw === staleRecord.raw) {
-      await unlink(reclaimPath).catch(unlinkError => { if (unlinkError.code !== 'ENOENT') throw unlinkError; });
-    }
-    staleReclaimObserved.delete(reclaimPath);
-    return false;
-  }
-  try {
-    const current = await readLockRecord(lockPath);
-    if (current.state === 'missing') return true;
-    if (current.raw !== staleRecord.raw) return false;
-    if (current.state === 'valid' && pidLiveness(current.pid) === 'alive') return false;
-    await unlink(lockPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    return true;
-  } finally {
-    staleReclaimObserved.delete(reclaimPath);
-    await releaseOwnedLock(reclaimPath, reclaimPayload.nonce);
-  }
-}
-
+// OS kernel advisory lock via util-linux `flock`: releases automatically on process exit,
+// SIGKILL, OOM, or reboot with zero stale-lock files or PID/TOCTOU races.
 export async function withRepoLock(lockPath, {
   timeoutMs = 10 * 60 * 1000,
-  pollMs = DEFAULT_LOCK_POLL_MS,
-  delay = sleep,
   onWait = () => {},
 } = {}, fn) {
-  const payload = { pid: process.pid, nonce: randomUUID() };
-  const deadline = performance.now() + timeoutMs;
-  const staleReclaimObserved = new Map();
-  let waiting = false;
-  let invalidSince;
-  while (true) {
-    try {
-      await createLockFile(lockPath, payload);
-      break;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-    if (performance.now() >= deadline) {
-      throw new Error(`Timed out waiting for Git cache lock after ${timeoutMs}ms`);
-    }
-    const record = await readLockRecord(lockPath);
-    if (record.state === 'missing') {
-      invalidSince = undefined;
-      continue;
-    }
-    if (record.state === 'invalid') {
-      invalidSince ??= performance.now();
-      if (performance.now() - invalidSince >= 1000) {
-        const reclaimed = await tryReclaimStaleLock(lockPath, record, staleReclaimObserved);
-        if (reclaimed) {
-          invalidSince = undefined;
-          continue;
-        }
+  const holder = spawn('flock', [
+    '-x', '-E', String(FLOCK_CONFLICT_EXIT), '-w', flockTimeoutArg(timeoutMs),
+    lockPath, 'sh', '-c', 'printf "ACQUIRED\\n"; read -r _',
+  ], { stdio: ['pipe', 'pipe', 'pipe'] });
+
+  let stdout = '';
+  let stderr = '';
+  holder.stdout.setEncoding('utf8');
+  holder.stderr.setEncoding('utf8');
+  holder.stderr.on('data', chunk => { stderr += chunk; });
+  holder.stdin.on('error', () => {});
+
+  const acquired = new Promise((resolveAcquire, rejectAcquire) => {
+    let settled = false;
+    const waitTimer = setTimeout(() => { if (!settled) onWait(); }, 200);
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(waitTimer);
+      if (error) rejectAcquire(error);
+      else resolveAcquire();
+    };
+    holder.stdout.on('data', chunk => {
+      stdout += chunk;
+      if (stdout.includes('ACQUIRED\n')) finish(null);
+    });
+    holder.once('error', error => finish(Object.assign(error, { termination: 'spawn' })));
+    holder.once('close', (code, signal) => {
+      if (code === FLOCK_CONFLICT_EXIT) {
+        finish(Object.assign(new Error(`Timed out waiting for Git cache lock after ${timeoutMs}ms`), { termination: 'timeout' }));
+      } else {
+        const detail = stderr.trim();
+        finish(Object.assign(new Error(`Git cache lock failed (${signal ?? code})${detail ? `: ${detail}` : ''}`), {
+          termination: signal ? 'signal' : 'exit', exitCode: code, signal,
+        }));
       }
-    } else {
-      invalidSince = undefined;
-      if (pidLiveness(record.pid) !== 'alive') {
-        const reclaimed = await tryReclaimStaleLock(lockPath, record, staleReclaimObserved);
-        if (reclaimed) continue;
-      }
-    }
-    if (!waiting) {
-      onWait();
-      waiting = true;
-    }
-    const remaining = Math.max(0, deadline - performance.now());
-    if (remaining === 0) throw new Error(`Timed out waiting for Git cache lock after ${timeoutMs}ms`);
-    await delay(Math.min(pollMs, remaining));
-  }
+    });
+  });
+
+  await acquired;
   try {
     return await fn();
   } finally {
-    await releaseOwnedLock(lockPath, payload.nonce);
+    const closed = new Promise(resolveClose => {
+      if (holder.exitCode !== null || holder.signalCode !== null) resolveClose();
+      else holder.once('close', () => resolveClose());
+    });
+    holder.stdin.end();
+    const killTimer = setTimeout(() => { holder.kill('SIGKILL'); }, 5000);
+    await closed;
+    clearTimeout(killTimer);
+  }
+}
+
+// Block until any surviving detached git child from an abruptly killed prior holder exits.
+async function waitForCacheOpDrain(opLockPath, timeoutMs) {
+  try {
+    await runProcess('flock', [
+      '-x', '-E', String(FLOCK_CONFLICT_EXIT), '-w', flockTimeoutArg(timeoutMs), opLockPath, 'true',
+    ], { timeoutMs: timeoutMs + 5000 });
+  } catch (error) {
+    if (error.exitCode === FLOCK_CONFLICT_EXIT) {
+      throw Object.assign(new Error(`Timed out waiting for active Git cache operation after ${timeoutMs}ms`), { termination: 'timeout' });
+    }
+    throw error;
   }
 }
 
@@ -378,12 +313,23 @@ async function removeLockfilesInTree(directory) {
   }
 }
 
-// Called only while holding the exclusive per-repo lock, so no live Git process owns cacheDir.
+// Safe only after holding lockPath AND draining opLockPath so zero git processes touch cacheDir.
 async function cleanStaleGitLockfiles(cacheDir) {
   await Promise.all([
     ...TOP_LEVEL_GIT_LOCKS.map(name => unlink(join(cacheDir, name)).catch(() => {})),
     removeLockfilesInTree(join(cacheDir, 'refs')).catch(() => {}),
   ]);
+}
+
+async function sweepOrphanedCacheDirs(cacheRoot, key) {
+  const initPrefix = `${key}.git.init-`;
+  const oldPrefix = `${key}.git.old-`;
+  const entries = await readdir(cacheRoot).catch(() => []);
+  await Promise.all(
+    entries
+      .filter(name => name.startsWith(initPrefix) || name.startsWith(oldPrefix))
+      .map(name => rm(join(cacheRoot, name), { recursive: true, force: true }).catch(() => {})),
+  );
 }
 
 async function isValidBareRepo(cacheDir, env, timeoutMs) {
@@ -411,19 +357,19 @@ async function readNamedRefs(cacheDir, names, env, timeoutMs) {
   return map;
 }
 
-async function maintainCache(cacheDir, activePrRef, env, timeoutMs) {
+async function maintainCache(cacheDir, opLockPath, activePrRef, env, timeoutMs) {
   try {
-    const refs = (await runGit(['for-each-ref', '--sort=-committerdate', '--format=%(refname)', 'refs/codjiflo/pr-*'], {
+    const refs = (await runCacheGit(opLockPath, ['for-each-ref', '--sort=-committerdate', '--format=%(refname)', 'refs/codjiflo/pr-*'], {
       cwd: cacheDir, env, timeoutMs,
     })).split('\n').filter(ref => ref && ref !== activePrRef);
     const keepOthers = Math.max(0, MAX_CACHED_PR_REFS - 1);
     for (const ref of refs.slice(keepOthers)) {
-      await runGit(['update-ref', '-d', ref], { cwd: cacheDir, env, timeoutMs }).catch(() => {});
+      await runCacheGit(opLockPath, ['update-ref', '-d', ref], { cwd: cacheDir, env, timeoutMs }).catch(() => {});
     }
     const packDir = join(cacheDir, 'objects', 'pack');
     const packCount = (await readdir(packDir).catch(() => [])).filter(name => name.endsWith('.pack')).length;
     if (packCount > REPACK_PACK_THRESHOLD) {
-      await runGit(['-c', 'gc.autoDetach=false', 'gc', '--quiet'], { cwd: cacheDir, env, timeoutMs });
+      await runCacheGit(opLockPath, ['-c', 'gc.autoDetach=false', 'gc', '--quiet'], { cwd: cacheDir, env, timeoutMs });
     }
   } catch {
     // Clean up any Git lockfiles if gc failed or timed out; maintenance must not fail a ready checkout.
@@ -432,22 +378,21 @@ async function maintainCache(cacheDir, activePrRef, env, timeoutMs) {
 }
 
 // Fetch into a fresh staging directory first and swap atomically so failed fetches never destroy an existing cache.
-async function buildColdCache({ cacheDir, cloneUrl, base, head, prRef, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log }) {
+async function buildColdCache({ cacheDir, opLockPath, cloneUrl, base, head, prRef, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log }) {
   const staging = `${cacheDir}.init-${randomUUID()}`;
   const backup = `${cacheDir}.old-${randomUUID()}`;
   let swappedExisting = false;
   try {
     await mkdir(staging, { mode: 0o700 });
-    await runGit(['init', '--bare', staging], { env: gitEnv, timeoutMs: localTimeoutMs });
-    await runGit(['config', 'gc.auto', '0'], { cwd: staging, env: gitEnv, timeoutMs: localTimeoutMs });
-    await runGit(['config', 'gc.autoDetach', 'false'], { cwd: staging, env: gitEnv, timeoutMs: localTimeoutMs });
-    await runGit(['remote', 'add', 'origin', cloneUrl], { cwd: staging, env: gitEnv, timeoutMs: localTimeoutMs });
+    await runCacheGit(opLockPath, ['init', '--bare', staging], { env: gitEnv, timeoutMs: localTimeoutMs });
+    await runCacheGit(opLockPath, ['config', 'gc.auto', '0'], { cwd: staging, env: gitEnv, timeoutMs: localTimeoutMs });
+    await runCacheGit(opLockPath, ['config', 'gc.autoDetach', 'false'], { cwd: staging, env: gitEnv, timeoutMs: localTimeoutMs });
     const refspecs = base === head
       ? [`+${base}:refs/codjiflo/base`]
       : [`+${base}:refs/codjiflo/base`, `+${head}:${prRef}`];
     const started = performance.now();
     await fetchWithRetry({
-      cwd: staging, env: gitEnv, remote: cloneUrl, refspecs, cloneUrl,
+      cwd: staging, env: gitEnv, remote: cloneUrl, refspecs, cloneUrl, opLockPath,
       extraConfig: ['-c', 'gc.auto=0', '-c', 'gc.autoDetach=false'],
       timeoutMs: fetchTimeoutMs, delay, log,
     });
@@ -472,9 +417,9 @@ async function buildColdCache({ cacheDir, cloneUrl, base, head, prRef, gitEnv, f
   }
 }
 
-async function cloneFromCache({ cacheDir, cloneUrl, cwd, gitEnv, localTimeoutMs }) {
+async function cloneFromCache({ cacheDir, opLockPath, cloneUrl, cwd, gitEnv, localTimeoutMs }) {
   const started = performance.now();
-  await runGit(['-c', 'protocol.file.allow=always', 'clone', '--local', '--no-checkout', '--no-tags', '--origin', 'origin', cacheDir, cwd], {
+  await runCacheGit(opLockPath, ['-c', 'protocol.file.allow=always', 'clone', '--local', '--no-checkout', '--no-tags', '--origin', 'origin', cacheDir, cwd], {
     env: gitEnv, timeoutMs: localTimeoutMs,
   });
   await runGit(['remote', 'set-url', 'origin', cloneUrl], { cwd, env: gitEnv, timeoutMs: localTimeoutMs });
@@ -486,6 +431,14 @@ function isNonCacheLocalFailure(error) {
   if (error.termination === 'timeout') return true;
   if (['ENOSPC', 'EACCES', 'EROFS', 'EPERM'].includes(error.code)) return true;
   return NON_CACHE_LOCAL_ERROR.test(error.message ?? '');
+}
+
+async function checkoutAndValidate({ cwd, base, head, gitEnv, localTimeoutMs }) {
+  await runGit(['checkout', '--detach', head], { cwd, env: gitEnv, timeoutMs: localTimeoutMs });
+  if (base !== head) {
+    await runGit(['merge-base', base, head], { cwd, env: gitEnv, timeoutMs: localTimeoutMs });
+    await runGit(['diff', '--no-ext-diff', '--no-textconv', '--numstat', base, head, '--'], { cwd, env: gitEnv, timeoutMs: localTimeoutMs });
+  }
 }
 
 async function bypassedCheckout({ cloneUrl, base, head, cwd, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log }) {
@@ -536,18 +489,21 @@ export async function prepareRepositoryCheckout({
   let cacheState = 'hit';
   let fetchMs = 0;
   let cloneMs = 0;
+  const lockTimeoutMs = Math.max(fetchTimeoutMs * 2, 10 * 60 * 1000);
 
   const populateFromCache = async ({ forceCold = false } = {}) => withRepoLock(cache.lockPath, {
-    timeoutMs: Math.max(fetchTimeoutMs * 2, 10 * 60 * 1000),
-    delay,
+    timeoutMs: lockTimeoutMs,
     onWait: () => log('Git cache waiting for repository lock'),
   }, async () => {
+    await waitForCacheOpDrain(cache.opLockPath, lockTimeoutMs);
+    await sweepOrphanedCacheDirs(cache.cacheRoot, cache.key);
     let fetchedDelta = false;
     const valid = !forceCold && await isValidBareRepo(cache.cacheDir, gitEnv, localTimeoutMs);
     if (!valid) {
       cacheState = 'cold';
       fetchMs += await buildColdCache({
-        cacheDir: cache.cacheDir, cloneUrl, base, head, prRef, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
+        cacheDir: cache.cacheDir, opLockPath: cache.opLockPath, cloneUrl, base, head, prRef,
+        gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
       });
     } else {
       await cleanStaleGitLockfiles(cache.cacheDir);
@@ -565,7 +521,7 @@ export async function prepareRepositoryCheckout({
         const started = performance.now();
         try {
           await fetchWithRetry({
-            cwd: cache.cacheDir, env: gitEnv, remote: cloneUrl, refspecs, cloneUrl,
+            cwd: cache.cacheDir, env: gitEnv, remote: cloneUrl, refspecs, cloneUrl, opLockPath: cache.opLockPath,
             extraConfig: ['-c', 'gc.auto=0', '-c', 'gc.autoDetach=false'],
             timeoutMs: fetchTimeoutMs, delay, log,
           });
@@ -576,49 +532,59 @@ export async function prepareRepositoryCheckout({
           log('Git cache appeared corrupted during fetch; rebuilding cold cache');
           cacheState = 'cold';
           fetchMs += await buildColdCache({
-            cacheDir: cache.cacheDir, cloneUrl, base, head, prRef, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
+            cacheDir: cache.cacheDir, opLockPath: cache.opLockPath, cloneUrl, base, head, prRef,
+            gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
           });
         }
       }
       if (cacheState !== 'cold') {
         try {
           if (hasBase && existingRefs.get('refs/codjiflo/base') !== base) {
-            await runGit(['update-ref', 'refs/codjiflo/base', base], { cwd: cache.cacheDir, env: gitEnv, timeoutMs: localTimeoutMs });
+            await runCacheGit(cache.opLockPath, ['update-ref', 'refs/codjiflo/base', base], { cwd: cache.cacheDir, env: gitEnv, timeoutMs: localTimeoutMs });
           }
           if (headPresent && head !== base && existingRefs.get(prRef) !== head) {
-            await runGit(['update-ref', prRef, head], { cwd: cache.cacheDir, env: gitEnv, timeoutMs: localTimeoutMs });
+            await runCacheGit(cache.opLockPath, ['update-ref', prRef, head], { cwd: cache.cacheDir, env: gitEnv, timeoutMs: localTimeoutMs });
           }
-        } catch {
+        } catch (error) {
+          if (isNonCacheLocalFailure(error)) throw error;
           log('Git cache ref update failed; rebuilding cold cache');
           cacheState = 'cold';
           fetchMs += await buildColdCache({
-            cacheDir: cache.cacheDir, cloneUrl, base, head, prRef, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
+            cacheDir: cache.cacheDir, opLockPath: cache.opLockPath, cloneUrl, base, head, prRef,
+            gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
           });
         }
       }
     }
     try {
-      cloneMs += await cloneFromCache({ cacheDir: cache.cacheDir, cloneUrl, cwd, gitEnv, localTimeoutMs });
+      cloneMs += await cloneFromCache({
+        cacheDir: cache.cacheDir, opLockPath: cache.opLockPath, cloneUrl, cwd, gitEnv, localTimeoutMs,
+      });
     } catch (error) {
       if (cacheState === 'cold' || isNonCacheLocalFailure(error)) throw error;
       log('Git cache clone failed; rebuilding cold cache');
       await rm(cwd, { recursive: true, force: true }).catch(() => {});
       cacheState = 'cold';
       fetchMs += await buildColdCache({
-        cacheDir: cache.cacheDir, cloneUrl, base, head, prRef, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
+        cacheDir: cache.cacheDir, opLockPath: cache.opLockPath, cloneUrl, base, head, prRef,
+        gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log,
       });
-      cloneMs += await cloneFromCache({ cacheDir: cache.cacheDir, cloneUrl, cwd, gitEnv, localTimeoutMs });
+      cloneMs += await cloneFromCache({
+        cacheDir: cache.cacheDir, opLockPath: cache.opLockPath, cloneUrl, cwd, gitEnv, localTimeoutMs,
+      });
     }
     if (fetchedDelta && cacheState === 'warm') {
-      await maintainCache(cache.cacheDir, prRef, gitEnv, localTimeoutMs);
+      await maintainCache(cache.cacheDir, cache.opLockPath, prRef, gitEnv, localTimeoutMs);
     }
   });
 
   try {
     await populateFromCache();
   } catch (error) {
-    if (!explicitCacheDir && CACHE_ACCESS_BYPASS_CODES.has(error.code)) {
-      log(`Git cache lock unavailable (${error.code}); bypassing cache`);
+    const flockMissing = error.termination === 'spawn' && error.code === 'ENOENT';
+    const defaultAccessDenied = !explicitCacheDir && (CACHE_ACCESS_BYPASS_CODES.has(error.code) || CACHE_ACCESS_DENIED_MESSAGE.test(error.message ?? ''));
+    if (flockMissing || defaultAccessDenied) {
+      log(`Git cache unavailable (${flockMissing ? 'flock not found' : error.code || 'read-only'}); bypassing cache`);
       await rm(cwd, { recursive: true, force: true }).catch(() => {});
       return bypassedCheckout({ cloneUrl, base, head, cwd, gitEnv, fetchTimeoutMs, localTimeoutMs, delay, log });
     }
@@ -627,14 +593,14 @@ export async function prepareRepositoryCheckout({
 
   let checkoutStart = performance.now();
   try {
-    await runGit(['checkout', '--detach', head], { cwd, env: gitEnv, timeoutMs: localTimeoutMs });
+    await checkoutAndValidate({ cwd, base, head, gitEnv, localTimeoutMs });
   } catch (error) {
     if (cacheState === 'cold' || isNonCacheLocalFailure(error)) throw error;
-    log('Git checkout from cache failed; rebuilding cold cache');
+    log('Git checkout validation from cache failed; rebuilding cold cache');
     await rm(cwd, { recursive: true, force: true }).catch(() => {});
     await populateFromCache({ forceCold: true });
     checkoutStart = performance.now();
-    await runGit(['checkout', '--detach', head], { cwd, env: gitEnv, timeoutMs: localTimeoutMs });
+    await checkoutAndValidate({ cwd, base, head, gitEnv, localTimeoutMs });
   }
   const checkoutMs = Math.round(performance.now() - checkoutStart);
   return { cacheState, fetchMs, cloneMs, checkoutMs };
