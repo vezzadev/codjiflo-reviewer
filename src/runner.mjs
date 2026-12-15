@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdir, mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,14 @@ import { envSecrets, secretRedactor } from './redaction.mjs';
 import { ompLogFormatter } from './omp-log.mjs';
 import { agyLogFormatter } from './agy-log.mjs';
 import { MAX_INLINE_INPUT } from './input-budget.mjs';
+import {
+  claimClaudeCredential,
+  classifyOmpQuota,
+  loadClaudeCredentials,
+  markClaudeUnavailable,
+} from './claude-credentials.mjs';
+
+const REVIEW_TIMEOUT_MS = 45 * 60 * 1000;
 
 const CONVERSATION_ID_FIELD = /"conversation_id"\s*:\s*"([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})"/gi;
 const AGY_MODEL_SLUG = /^[a-z0-9][a-z0-9._-]*$/i;
@@ -298,6 +307,52 @@ function reviewerEnv(env, runtimeEnv, hindsightConfigPath, contractPath) {
   };
 }
 
+function ompAttemptEnv(env, runtimeEnv, hindsightConfigPath, contractPath, { authMode, apiAgentDir, apiKey }) {
+  const base = reviewerEnv(env, runtimeEnv, hindsightConfigPath, contractPath);
+  for (const key of Object.keys(base)) {
+    const upper = key.toUpperCase();
+    if (['ANTHROPIC_API_KEY', 'ANTHROPIC_OAUTH_TOKEN'].includes(upper)) delete base[key];
+    if (authMode === 'api-key' && (
+      ['ANTHROPIC_FOUNDRY_API_KEY', 'CLAUDE_CODE_USE_FOUNDRY', 'OMP_PROFILE', 'PI_PROFILE', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR'].includes(upper)
+      || upper.startsWith('OMP_AUTH_BROKER')
+    )) {
+      delete base[key];
+    }
+  }
+  if (authMode === 'api-key') {
+    base.PI_CODING_AGENT_DIR = apiAgentDir;
+    base.ANTHROPIC_API_KEY = apiKey;
+  }
+  return base;
+}
+
+async function prepareApiAgentDir(env, scratch) {
+  const apiAgentDir = join(scratch, 'omp-api-agent');
+  await mkdir(apiAgentDir, { mode: 0o700 });
+  let sourceDir = env.PI_CODING_AGENT_DIR;
+  if (!sourceDir) {
+    let home;
+    try { home = env.HOME || env.USERPROFILE || homedir(); } catch { home = undefined; }
+    if (typeof home === 'string' && home) sourceDir = join(home, '.omp', 'agent');
+  }
+  if (!sourceDir) return apiAgentDir;
+  let handle;
+  try {
+    handle = await open(join(sourceDir, 'models.yml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile()) return apiAgentDir;
+    const content = await handle.readFile('utf8');
+    // A models.yml apiKey override outranks ANTHROPIC_API_KEY in OMP.
+    if (/(?:^|[{,\s])["']?apiKey["']?\s*:/m.test(content)) return apiAgentDir;
+    await writeFile(join(apiAgentDir, 'models.yml'), content, { mode: 0o600 });
+  } catch {
+    // models.yml is optional; missing or unreadable files fall back to OMP defaults.
+  } finally {
+    await handle?.close();
+  }
+  return apiAgentDir;
+}
+
 function failureStatus(error) {
   return error.termination === 'timeout' ? 'timed out'
     : error.termination === 'exit' ? `failed (exit ${error.exitCode})`
@@ -366,7 +421,72 @@ async function runAgyReviewer({ preset, prompt, evidenceDir, priorIds = [], cwd,
   }
 }
 
-export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], cwd, temp, env = process.env, logStream = 'live' }) {
+async function runOmpAttempt({
+  model, effort, prompt, priorIds, cwd, parent, env, logStream,
+  authMode, apiKey, remainingMs, out, err, currentSecrets,
+}) {
+  const timeoutMs = remainingMs();
+  const scratch = await mkdtemp(join(parent, 'review-runtime-'));
+  const runtimeEnv = runtimeScratchEnv(scratch);
+  const transcript = logStream === 'live' ? ompLogFormatter(text => out.write(text), currentSecrets) : undefined;
+  const ompConfig = authMode === 'api-key' ? { ...OMP_REVIEW_CONFIG, retry: { enabled: false } } : OMP_REVIEW_CONFIG;
+  const maxTimeArg = timeoutMs >= REVIEW_TIMEOUT_MS ? '45m' : `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`;
+  let stdout;
+  try {
+    await Promise.all([...new Set(Object.values(runtimeEnv))].map(directory => mkdir(directory, { mode: 0o700 })));
+    const config = join(scratch, 'config.json');
+    const hindsightConfigPath = join(scratch, 'hindsight.json');
+    const contractPath = join(scratch, 'contract.json');
+    const [apiAgentDir] = await Promise.all([
+      authMode === 'api-key' ? prepareApiAgentDir(env, scratch) : Promise.resolve(undefined),
+      writeFile(config, JSON.stringify(ompConfig), { mode: 0o600 }),
+      writeFile(hindsightConfigPath, JSON.stringify(HINDSIGHT_DISABLED_CONFIG), { mode: 0o600 }),
+      writeFile(contractPath, JSON.stringify({ priorIds }), { mode: 0o600 }),
+    ]);
+    // API-key attempts isolate PI_CODING_AGENT_DIR so OMP cannot silently spill
+    // onto OAuth quota; OAuth runs keep the runner's shared OMP store.
+    const attemptEnv = ompAttemptEnv(env, runtimeEnv, hindsightConfigPath, contractPath, { authMode, apiAgentDir, apiKey });
+    stdout = await runProcess(env.CODJIFLO_OMP_BIN || 'omp', [
+      '-p', '--mode', 'json', '--no-session', '--no-title', '--no-lsp', '--no-pty',
+      '--no-extensions', '--no-skills', '--no-rules', '--tools', 'read,grep,glob,find,bash',
+      '--model', model, '--thinking', effort, '--max-time', maxTimeArg,
+      '--config', config, '--extension', fileURLToPath(new URL('./omp-review-extension.mjs', import.meta.url)),
+    ], { cwd, env: attemptEnv, input: prompt, stream: true,
+      streamOutput: { stdout: chunk => transcript?.write(chunk), stderr: chunk => err.write(chunk) }, timeoutMs });
+  } catch (error) {
+    if (authMode === 'api-key' && error.termination === 'exit') {
+      const quota = classifyOmpQuota(error.stdout);
+      if (quota) return { quota };
+    }
+    const diagnostic = ompDiagnostics(error.stdout, out.redact);
+    const logs = logStream === 'live' ? 'See process logs for details.' : 'OMP output was withheld from the logs; rerun the review locally for details.';
+    throw new Error(out.redact(`OMP review ${failureStatus(error)}.${diagnostic ? `\n${diagnostic}` : ` ${logs}`}`));
+  } finally {
+    transcript?.end();
+    await rm(scratch, { recursive: true, force: true });
+  }
+  try {
+    return { result: parseOmpReview(stdout, priorIds) };
+  } catch (error) {
+    if (authMode === 'api-key') {
+      const quota = classifyOmpQuota(stdout);
+      if (quota) return { quota };
+    }
+    const diagnostic = ompDiagnostics(stdout, out.redact);
+    throw new Error(out.redact(`${error.message}${diagnostic ? `\n${diagnostic}` : ''}`));
+  }
+}
+
+function redactReviewValue(value, redact) {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(item => redactReviewValue(item, redact));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactReviewValue(v, redact)]));
+  }
+  return value;
+}
+
+export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], cwd, temp, env = process.env, logStream = 'live', timeoutMs = REVIEW_TIMEOUT_MS }) {
   if (prompt.length > MAX_INLINE_INPUT) throw new Error('Review input exceeds inline budget; structured evidence preparation is required');
   const parent = await realpath(temp), checkout = await realpath(cwd);
   const fromCheckout = relative(checkout, parent);
@@ -381,48 +501,56 @@ export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], 
     throw new Error('OMP review model must be explicitly provider-qualified and match its preset provider');
   }
   reviewSchema(priorIds);
-  const scratch = await mkdtemp(join(parent, 'review-runtime-'));
-  const runtimeEnv = runtimeScratchEnv(scratch);
-  const secrets = envSecrets(env);
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = () => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('OMP review timed out (total provider deadline).');
+    return remaining;
+  };
+  const credentialPool = await loadClaudeCredentials(env);
+  const knownSecrets = new Set([...envSecrets(env), ...credentialPool.credentials.map(credential => credential.apiKey)]);
   if (logStream === 'withheld') console.log('OMP output withheld from logs: the reviewed repository is private.');
-  const out = secretRedactor(secrets, text => { if (logStream === 'live') process.stdout.write(text); });
-  const err = secretRedactor(secrets, text => { if (logStream === 'live') process.stderr.write(text); });
-  // Withheld output is not rendered at all. The formatter redacts each value
-  // before clipping; the stream redactor still covers what it writes.
-  const transcript = logStream === 'live' ? ompLogFormatter(text => out.write(text), secrets) : undefined;
-  let stdout;
+  const out = secretRedactor([...knownSecrets], text => { if (logStream === 'live') process.stdout.write(text); });
+  const err = secretRedactor([...knownSecrets], text => { if (logStream === 'live') process.stderr.write(text); });
+  const rememberSecrets = extra => {
+    const fresh = extra.filter(Boolean);
+    for (const secret of fresh) knownSecrets.add(secret);
+    out.add(fresh);
+    err.add(fresh);
+  };
   try {
-    await Promise.all([...new Set(Object.values(runtimeEnv))].map(directory => mkdir(directory, { mode: 0o700 })));
-    const config = join(scratch, 'config.json');
-    const hindsightConfigPath = join(scratch, 'hindsight.json');
-    const contractPath = join(scratch, 'contract.json');
-    await Promise.all([
-      writeFile(config, JSON.stringify(OMP_REVIEW_CONFIG), { mode: 0o600 }),
-      writeFile(hindsightConfigPath, JSON.stringify(HINDSIGHT_DISABLED_CONFIG), { mode: 0o600 }),
-      writeFile(contractPath, JSON.stringify({ priorIds }), { mode: 0o600 }),
-    ]);
-    // Do not override HOME/OMP data directories or copy credentials: OMP owns
-    // shared refresh persistence, usage-aware account selection and retries.
-    stdout = await runProcess(env.CODJIFLO_OMP_BIN || 'omp', [
-      '-p', '--mode', 'json', '--no-session', '--no-title', '--no-lsp', '--no-pty',
-      '--no-extensions', '--no-skills', '--no-rules', '--tools', 'read,grep,glob,find,bash',
-      '--model', model, '--thinking', preset.effort, '--max-time', '45m',
-      '--config', config, '--extension', fileURLToPath(new URL('./omp-review-extension.mjs', import.meta.url)),
-    ], { cwd, env: reviewerEnv(env, runtimeEnv, hindsightConfigPath, contractPath), input: prompt, stream: true,
-      streamOutput: { stdout: chunk => transcript?.write(chunk), stderr: chunk => err.write(chunk) }, timeoutMs: 45 * 60 * 1000 });
+    if (credentialPool.mode === 'api-pool') {
+      const attempted = [];
+      while (true) {
+        remainingMs();
+        const credential = await claimClaudeCredential(credentialPool, attempted);
+        rememberSecrets([
+          ...credentialPool.credentials.map(value => value.apiKey),
+          ...(credential ? [credential.apiKey] : []),
+        ]);
+        if (!credential) break;
+        attempted.push(credential.id);
+        console.log(`OMP route: API credential ${credential.id}`);
+        const attempt = await runOmpAttempt({
+          model, effort: preset.effort, prompt, priorIds, cwd, parent, env, logStream,
+          authMode: 'api-key', apiKey: credential.apiKey, remainingMs, out, err,
+          currentSecrets: [...knownSecrets],
+        });
+        if (attempt.result) return redactReviewValue(attempt.result, out.redact);
+        await markClaudeUnavailable(credentialPool, credential, attempt.quota);
+        console.log(`OMP route: API credential ${credential.id} unavailable (${attempt.quota.reason})`);
+      }
+      console.log('OMP route: eligible API credentials unavailable; falling back to OMP OAuth quota');
+    }
+    const fallback = await runOmpAttempt({
+      model, effort: preset.effort, prompt, priorIds, cwd, parent, env, logStream,
+      authMode: 'oauth', remainingMs, out, err, currentSecrets: [...knownSecrets],
+    });
+    return redactReviewValue(fallback.result, out.redact);
   } catch (error) {
-    const diagnostic = ompDiagnostics(error.stdout, out.redact);
-    const logs = logStream === 'live' ? 'See process logs for details.' : 'OMP output was withheld from the logs; rerun the review locally for details.';
-    throw new Error(`OMP review ${failureStatus(error)}.${diagnostic ? `\n${diagnostic}` : ` ${logs}`}`);
+    throw new Error(out.redact(error?.message ?? 'OMP review failed'));
   } finally {
-    transcript?.end();
     out.end();
     err.end();
-    await rm(scratch, { recursive: true, force: true });
-  }
-  try { return parseOmpReview(stdout, priorIds); }
-  catch (error) {
-    const diagnostic = ompDiagnostics(stdout, out.redact);
-    throw new Error(`${error.message}${diagnostic ? `\n${diagnostic}` : ''}`);
   }
 }

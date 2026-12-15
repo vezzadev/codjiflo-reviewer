@@ -3,7 +3,7 @@
 
 # Codjiflo Reviewer
 
-A mention-triggered GitHub PR reviewer for trusted self-hosters. One deployment serves every repository its GitHub App is installed on: repositories need no workflow, variable, secret, or runner of their own. Requires Node.js 22+, Git, and either Google Antigravity CLI (`agy`, for the default `neon-*` presets) or Oh My Pi (`omp`, for `opus-*` presets) with access to the selected model. No Codjiflo credential pool or multi-tenant infrastructure.
+A mention-triggered GitHub PR reviewer for trusted self-hosters. One deployment serves every repository its GitHub App is installed on: repositories need no workflow, variable, secret, or runner of their own. Requires Node.js 22+, Git, and either Google Antigravity CLI (`agy`, for the default `neon-*` presets) or Oh My Pi (`omp`, for `opus-*` presets) with access to the selected model. No multi-tenant infrastructure.
 
 Comment on an open PR:
 
@@ -102,9 +102,21 @@ Reviewer work has one 45-minute limit; the review job has a 55-minute limit, bel
 
 ### Reviewer authentication and account selection
 
-`agy` (Antigravity CLI) owns its signed-in Google account session (such as a Google AI Ultra account) and token refresh under the runner OS user; `agy` uses one signed-in account per OS user. OMP owns provider authentication, refresh, automatic quota-aware account selection, and its configured account pool for `opus-*` presets. Codjiflo invokes the ordinary `agy` or `omp` installation with the selected model and effort and does not extract OAuth tokens, copy credentials, rotate API keys, or maintain quota/cooldown state. An exhausted account in one CLI does not establish that another backend is exhausted.
+`agy` (Antigravity CLI) owns its signed-in Google account session (such as a Google AI Ultra account) and token refresh under the runner OS user; `agy` uses one signed-in account per OS user.
 
-Configure accounts through your normal `agy` / `omp` authentication workflow under the runner OS user. Ensure that user's service environment can find `agy` / `omp` and their normal configuration. On headless Linux runners where a desktop keyring is unavailable, `agy` uses file token storage (or set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`). No Codjiflo API-key setup command, routing-state file, SDK installation, or credential migration is required. Existing obsolete Codjiflo pool files are not read. Account availability does not guarantee a model will finish a review: unsuccessful or incomplete runs still publish no verdict.
+For `opus-*` presets, Codjiflo first checks the private host-local API-key pool at `CODJIFLO_ANTHROPIC_KEYS_FILE` (default `~/.config/codjiflo/anthropic-keys.json`, owner-only regular file `0600`, no symlinks, containing `{"keys":[{"id":"api-1","apiKey":"...","quotaGroup":"optional-group"}, ...]}` with one or more unique keys). When present, Codjiflo claims eligible keys round-robin using locked shared state at `CODJIFLO_CLAUDE_STATE_FILE` (default `~/.local/state/codjiflo/claude-routing.json`, mode `0600`, cooperating via `<state-file>.lock`), and invokes `omp` with an isolated per-attempt `PI_CODING_AGENT_DIR` and `ANTHROPIC_API_KEY` in the subprocess environment (never in `argv`) so API-key attempts cannot silently spill onto OMP OAuth quota. Terminal Anthropic quota errors (`credit-balance`, `spend-limit`, and `429` rate limits) mark the key's `quotaGroup` unavailable and rotate to the next eligible key within the same 45-minute provider deadline; non-quota failures (such as `401` authentication errors, malformed results, or timeouts) fail closed immediately without marking keys unavailable or falling back.
+
+Once no eligible API keys remain—or when no keys file exists—Codjiflo falls back to OMP's shared OAuth account pool under the runner OS user (with `ANTHROPIC_API_KEY` and `ANTHROPIC_OAUTH_TOKEN` stripped from the subprocess environment). OMP owns OAuth token refresh and usage-aware account selection for that fallback. An exhausted account in one backend (`agy` vs `omp`) does not establish that another backend is exhausted.
+
+Manage the optional API-key pool locally as the runner OS user (never pass secrets in `argv`):
+
+```sh
+node scripts/claude-keys.mjs configure --stdin < keys.json
+node scripts/claude-keys.mjs status
+node scripts/claude-keys.mjs reset [ID ...]
+```
+
+Configure `agy` and OMP OAuth accounts through their normal login workflows under the runner OS user. On headless Linux runners where a desktop keyring is unavailable, `agy` uses file token storage (or set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`). Account availability does not guarantee a model will finish a review: unsuccessful or incomplete runs still publish no verdict.
 
 ### Per-repository settings
 
@@ -198,7 +210,7 @@ node bin/codjiflo-reviewer.mjs --repo owner/repo --pr 123 --requester your-login
 
 Local `--requester` is an operator assertion, not remote authentication. Do not expose this CLI as an unauthenticated service. Comment-based runs always use the fetched comment's author instead.
 
-Other environment: `GH_TOKEN` is a fallback for `GITHUB_TOKEN`; `GITHUB_API_URL` supports GitHub Enterprise/the fixture server; PR metadata supplies its clone URL. `CODJIFLO_AGY_BIN` and `CODJIFLO_OMP_BIN` override the reviewer `agy` and `omp` executable paths (also used by fixtures). `CODJIFLO_DOCS_CODEX_BIN` independently overrides Codex for the optional documentation helper only. `GITHUB_RUN_ID`, `GITHUB_REPOSITORY`, and `GITHUB_SERVER_URL` build kickoff links to the run in the repository hosting the workflow.
+Other environment: `GH_TOKEN` is a fallback for `GITHUB_TOKEN`; `GITHUB_API_URL` supports GitHub Enterprise/the fixture server; PR metadata supplies its clone URL. `CODJIFLO_AGY_BIN` and `CODJIFLO_OMP_BIN` override the reviewer `agy` and `omp` executable paths (also used by fixtures). `CODJIFLO_ANTHROPIC_KEYS_FILE` and `CODJIFLO_CLAUDE_STATE_FILE` override the optional Anthropic API-key pool and routing-state file paths. `CODJIFLO_DOCS_CODEX_BIN` independently overrides Codex for the optional documentation helper only. `GITHUB_RUN_ID`, `GITHUB_REPOSITORY`, and `GITHUB_SERVER_URL` build kickoff links to the run in the repository hosting the workflow.
 
 The disposable checkout and reviewer receive a copied environment without caller repository selectors (`GIT_DIR`, `GIT_WORK_TREE`, index/object/common-directory overrides, namespaces, discovery ceilings, and related Git-local variables), inherited pathspec modes (`GIT_ICASE_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, and `GIT_LITERAL_PATHSPECS`), or command-level config overrides (`GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, and indexed `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`). Selector names are matched case-insensitively. This keeps Git inspection pinned to the fetched PR rather than a caller's checkout and prevents inherited pathspec magic from breaking current-head repository-instruction lookup. Git installation, TLS, and authentication transport settings such as `GIT_EXEC_PATH`, `GIT_SSL_CAINFO`, and `GIT_SSH_COMMAND` remain available. Normal trusted host Git configuration still applies, including operator selectors `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, and `GIT_CONFIG_NOSYSTEM`; this is not a universal Git-configuration sandbox. The orchestrator adds its GitHub authorization header only to its own Git commands. The reviewer receives neither that header nor inherited `GITHUB_TOKEN`/`GH_TOKEN` variables (including mixed-case spellings), while provider API credentials remain available. Publication retains the orchestrator's GitHub credentials.
 
@@ -228,7 +240,7 @@ npm test
 npm run smoke
 ```
 
-Tests cover authorization, native review coordinates, approval and changes-requested checkpoints, multi-round finding reconciliation, incompatible and legacy checkpoint fallbacks, malformed results, superseded publication, initial snapshot consistency, closed-PR rejection, publication-only recovery, subprocess deadlines, secret redaction, `agy` and `omp` invocation and completion validation, and the shared tool-policy contract.
+Tests cover authorization, native review coordinates, approval and changes-requested checkpoints, multi-round finding reconciliation, incompatible and legacy checkpoint fallbacks, malformed results, superseded publication, initial snapshot consistency, closed-PR rejection, publication-only recovery, subprocess deadlines, secret redaction, Anthropic API-key pool routing and OAuth fallback, `agy` and `omp` invocation and completion validation, and the shared tool-policy contract.
 
 The smoke runs the **real entry point and orchestration**, native fetch against a loopback GitHub fixture, Git fetch/checkout of a temporary repository, and fixture reviewer executables for each preset. It checks native review payloads and LEFT/RIGHT ranges, approval withholding and changes requests pinned through head/base movement, initial snapshot rejection before model invocation, and closed-PR rejection. The deterministic suite makes no paid model calls or remote writes and cleans up afterward; hosted CI needs no self-hosted runner or live authentication. Historical-commit and inline-coordinate acceptance on real GitHub remains subject to the API, not established by these fixtures.
 
