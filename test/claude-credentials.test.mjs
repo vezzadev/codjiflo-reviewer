@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -150,10 +150,12 @@ test('rejects invalid configuration, wrong permissions, symlinks, and corrupt st
   for (const bad of [
     { keys: [] },
     { keys: [{ id: 'api-1', apiKey: 'secret-1' }], extra: true },
-    { keys: [{ id: 'api-1', apiKey: 'has space' }] },
-    { keys: [{ id: 'api-1', apiKey: 'dup' }, { id: 'api-2', apiKey: 'dup' }] },
-    { keys: [{ id: 'api-1', apiKey: 'a' }, { id: 'api-1', apiKey: 'b' }] },
-    { keys: [{ id: 'secret-1', apiKey: 'secret-1' }] },
+    { keys: [{ id: 'api-1', apiKey: 'short' }] },
+    { keys: [{ id: 'api-1', apiKey: 'has space key' }] },
+    { keys: [{ id: 'api-1', apiKey: 'duplicate-key' }, { id: 'api-2', apiKey: 'duplicate-key' }] },
+    { keys: [{ id: 'api-1', apiKey: 'unique-key-1' }, { id: 'api-1', apiKey: 'unique-key-2' }] },
+    { keys: [{ id: 'prefix-secret-1234', apiKey: 'secret-1234' }] },
+    { keys: [{ id: 'api-1', apiKey: 'secret-1234', quotaGroup: 'grp-secret-1234' }] },
   ]) {
     await assert.rejects(configureClaudeCredentials(f.env, bad), /Claude credentials:/);
   }
@@ -231,4 +233,70 @@ test('classifyOmpQuota classifies Anthropic quota errors and rejects auth or pro
     messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Your credit balance is too low to access the Anthropic API.' }] }],
   }) + '\n';
   assert.equal(classifyOmpQuota(prose, now), null);
+});
+
+test('handles short/overflowing retry-after-ms, elapsed cooldowns, multiline JSON, bare 429 type, and RFC3339/timed resets', async t => {
+  const now = Date.parse('2026-12-15T16:00:00Z');
+  const shortCooldown = classifyOmpQuotaMessage('429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limited."}} retry-after-ms=10', now);
+  assert.deepEqual(shortCooldown, { status: 'cooldown', retryAt: now + 1000, reason: 'rate-limit' });
+  const hugeCooldown = classifyOmpQuotaMessage(`429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limited."}} retry-after-ms=${Number.MAX_SAFE_INTEGER}`, now);
+  assert.equal(hugeCooldown.status, 'cooldown');
+  assert.equal(Number.isSafeInteger(hugeCooldown.retryAt), true);
+  assert.equal(hugeCooldown.retryAt, now + 30 * 24 * 60 * 60 * 1000);
+
+  // Elapsed cooldown passed to markClaudeUnavailable is a no-op instead of aborting rotation.
+  const f = await fixture(t, sample(2));
+  const claimed = await claimClaudeCredential(f.config, [], now);
+  await markClaudeUnavailable(f.config, claimed, { status: 'cooldown', retryAt: now - 5, reason: 'rate-limit' }, now);
+  assert.equal((await getClaudeCredentialStatus(f.config, now)).keys[0].status, 'ready');
+
+  // Bare rate_limit_error and multiline JSON payloads classify cleanly.
+  assert.deepEqual(
+    classifyOmpQuotaMessage('Error: 429\n{\n  "type": "error",\n  "error": {\n    "type": "rate_limit_error",\n    "message": "Limit exceeded"\n  }\n}\nretry-after-ms=5000', now),
+    { status: 'cooldown', retryAt: now + 5000, reason: 'rate-limit' },
+  );
+  assert.deepEqual(
+    classifyOmpQuotaMessage('{"type":"error","error":{"type":"rate_limit_error","message":"Limit exceeded"}}', now),
+    { status: 'cooldown', retryAt: now + 60_000, reason: 'rate-limit' },
+  );
+  // RFC 3339 offset and timed UTC resets preserve time-of-day rather than truncating to midnight.
+  assert.deepEqual(
+    classifyOmpQuotaMessage('400 {"type":"error","error":{"type":"enforced_spend_limit_reached","message":"You have reached your specified API usage limits. You will regain access on 2026-12-15 at 20:30:15 UTC."}}', now),
+    { status: 'exhausted', retryAt: Date.parse('2026-12-15T20:30:15Z'), reason: 'spend-limit' },
+  );
+  assert.deepEqual(
+    classifyOmpQuotaMessage('400 {"type":"error","error":{"type":"enforced_spend_limit_reached","message":"Resets at 2026-12-15T20:30:00+00:00."}}', now),
+    { status: 'exhausted', retryAt: Date.parse('2026-12-15T20:30:00Z'), reason: 'spend-limit' },
+  );
+});
+
+test('status is read-only, ancestor symlinks are permitted, and CLI surfaces stale-lock diagnostics', async t => {
+  const f = await fixture(t, null);
+  const statusEmpty = await getClaudeCredentialStatus(f.config);
+  assert.deepEqual(statusEmpty, { mode: 'oauth-only', cursor: 0, keys: [] });
+  await assert.rejects(stat(f.config.stateFile), { code: 'ENOENT' });
+
+  // Symlinked ancestor directory succeeds while leaf directory remains private (0700).
+  const realRoot = path.join(f.home, 'real-root');
+  const linkedRoot = path.join(f.home, 'linked-root');
+  await mkdir(realRoot, { mode: 0o755 });
+  await symlink(realRoot, linkedRoot);
+  const linkedEnv = {
+    ...f.env,
+    CODJIFLO_ANTHROPIC_KEYS_FILE: path.join(linkedRoot, 'codjiflo/keys.json'),
+    CODJIFLO_CLAUDE_STATE_FILE: path.join(linkedRoot, 'state/routing.json'),
+  };
+  await configureClaudeCredentials(linkedEnv, sample(2));
+  const linkedConfig = await loadClaudeCredentials(linkedEnv);
+  assert.equal((await getClaudeCredentialStatus(linkedConfig)).keys.length, 2);
+  await assert.rejects(stat(linkedConfig.stateFile), { code: 'ENOENT' });
+
+  // Stale lock error surfaces the lock path through scripts/claude-keys.mjs.
+  await mkdir(path.dirname(linkedConfig.stateFile), { recursive: true, mode: 0o700 });
+  const staleLock = `${linkedConfig.stateFile}.lock`;
+  await writeFile(staleLock, 'pid=999999\n', { mode: 0o600 });
+  const resetRes = await subprocess([cli, 'reset'], linkedEnv);
+  assert.equal(resetRes.code, 1);
+  assert.ok(resetRes.stderr.includes(staleLock), `expected lock path in stderr: ${resetRes.stderr}`);
+  assert.match(resetRes.stderr, /confirm no review or claude-keys process is running/);
 });

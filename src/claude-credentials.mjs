@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { mkdir, open, rename, rm, lstat } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, rm, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -7,7 +7,10 @@ import { acquireLock } from './file-lock.mjs';
 
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
 const REASON = /^[A-Za-z0-9_-]{1,80}$/;
+const MIN_API_KEY_LENGTH = 8;
+const MIN_RATE_LIMIT_COOLDOWN_MS = 1_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const fingerprint = key => createHash('sha256').update(key).digest('hex');
 const failure = message => new Error(`Claude credentials: ${message}`);
 
@@ -31,7 +34,7 @@ function validateKeys(value) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)
         || Object.keys(entry).some(k => !['id', 'apiKey', 'quotaGroup'].includes(k))
         || typeof entry.id !== 'string' || !LABEL.test(entry.id)
-        || typeof entry.apiKey !== 'string' || entry.apiKey.length < 1
+        || typeof entry.apiKey !== 'string' || entry.apiKey.length < MIN_API_KEY_LENGTH
         || /\s|[\x00-\x1f\x7f]/.test(entry.apiKey)
         || (entry.quotaGroup !== undefined && (typeof entry.quotaGroup !== 'string' || !LABEL.test(entry.quotaGroup)))
         || ids.has(entry.id) || secrets.has(entry.apiKey)) {
@@ -46,7 +49,7 @@ function validateKeys(value) {
       fingerprint: fingerprint(entry.apiKey),
     };
   });
-  if (credentials.some(entry => credentials.some(key => entry.id === key.apiKey || entry.quotaGroup === key.apiKey))) {
+  if (credentials.some(entry => credentials.some(key => entry.id.includes(key.apiKey) || entry.quotaGroup.includes(key.apiKey)))) {
     throw failure('key labels must not contain credentials');
   }
   return credentials;
@@ -57,8 +60,8 @@ async function readPrivate(file, kind) {
   try {
     // Refuse symlinks and check the opened inode, not a prior path stat.
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await handle.stat();
-    if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600 || (process.getuid && stat.uid !== process.getuid())) {
+    const info = await handle.stat();
+    if (!info.isFile() || (info.mode & 0o7777) !== 0o600 || (process.getuid && info.uid !== process.getuid())) {
       throw failure(`${kind} must be an owner-only regular file (0600)`);
     }
     const text = await handle.readFile('utf8');
@@ -72,17 +75,22 @@ async function readPrivate(file, kind) {
   }
 }
 
-async function privateDirectory(directory) {
+async function privateDirectory(directory, leaf = true) {
   try {
-    const stat = await lstat(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw failure('storage parent must be a directory');
+    // Allow symlinked ancestor directories (e.g. dotfiles or volume mounts),
+    // but refuse a symlinked leaf storage directory itself.
+    const info = leaf ? await lstat(directory) : await stat(directory);
+    if (!info.isDirectory() || (leaf && info.isSymbolicLink())) throw failure('storage parent must be a directory');
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (error.code !== 'ENOENT') {
+      if (error.message?.startsWith('Claude credentials:')) throw error;
+      throw failure('storage parent must be a directory');
+    }
     const parent = path.dirname(directory);
-    if (parent !== directory) await privateDirectory(parent);
+    if (parent !== directory) await privateDirectory(parent, false);
     try { await mkdir(directory, { mode: 0o700 }); } catch (mkdirError) { if (mkdirError.code !== 'EEXIST') throw mkdirError; }
-    const stat = await lstat(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o700 || (process.getuid && stat.uid !== process.getuid())) {
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o700 || (process.getuid && info.uid !== process.getuid())) {
       throw failure('new storage directory must be private (0700)');
     }
   }
@@ -90,18 +98,17 @@ async function privateDirectory(directory) {
 
 async function atomicWrite(file, value) {
   await privateDirectory(path.dirname(file));
-  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  const stagingPath = `${file}.${process.pid}.${randomUUID()}.tmp`;
   let handle;
   try {
-    handle = await open(temporary, 'wx', 0o600);
+    handle = await open(stagingPath, 'wx', 0o600);
     await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`);
     await handle.sync();
     await handle.close();
     handle = null;
-    await rename(temporary, file);
+    await rename(stagingPath, file);
   } finally {
-    await handle?.close();
-    await rm(temporary, { force: true });
+    try { await handle?.close(); } finally { await rm(stagingPath, { force: true }); }
   }
 }
 
@@ -153,10 +160,38 @@ const freshEntry = credential => ({
   reason: null,
 });
 
+function reconcileState(stored, credentials, recover = false) {
+  const state = recover
+    ? { version: 1, cursor: 0, keys: {} }
+    : validateState(stored === undefined ? { version: 1, cursor: 0, keys: {} } : stored);
+  const current = {};
+  for (const credential of credentials) {
+    const previous = state.keys[credential.id];
+    current[credential.id] = previous?.fingerprint === credential.fingerprint && previous?.quotaGroup === credential.quotaGroup
+      ? { ...previous }
+      : freshEntry(credential);
+  }
+  return {
+    version: 1,
+    cursor: credentials.length ? state.cursor % credentials.length : 0,
+    keys: current,
+  };
+}
+
+async function acquireRoutingLock(lock) {
+  try {
+    return await acquireLock(lock, { label: 'Claude routing', staleLabel: 'Claude routing', onWait: () => {} });
+  } catch (error) {
+    const message = String(error?.message ?? 'could not acquire routing lock')
+      .replace('confirm no preparation is running', 'confirm no review or claude-keys process is running');
+    throw failure(message);
+  }
+}
+
 async function withState(config, operation, { recover = false } = {}) {
   await privateDirectory(path.dirname(config.stateFile));
   const lock = `${config.stateFile}.lock`;
-  const handle = await acquireLock(lock, { label: 'Claude routing', staleLabel: 'Claude routing', onWait: () => {} });
+  const handle = await acquireRoutingLock(lock);
   try {
     await handle.writeFile(`pid=${process.pid}\n`);
     // Re-read credentials inside the critical section so old in-flight callers
@@ -165,29 +200,14 @@ async function withState(config, operation, { recover = false } = {}) {
     const credentials = value === undefined ? [] : validateKeys(value);
     config.credentials = credentials;
     config.mode = credentials.length ? 'api-pool' : 'oauth-only';
-    let state;
-    if (recover) {
-      state = { version: 1, cursor: 0, keys: {} };
-    } else {
-      const stored = await readPrivate(config.stateFile, 'routing state');
-      state = validateState(stored === undefined ? { version: 1, cursor: 0, keys: {} } : stored);
-    }
-    const current = {};
-    for (const credential of credentials) {
-      const previous = state.keys[credential.id];
-      current[credential.id] = previous?.fingerprint === credential.fingerprint && previous?.quotaGroup === credential.quotaGroup
-        ? previous
-        : freshEntry(credential);
-    }
-    state.keys = current;
-    state.cursor = credentials.length ? state.cursor % credentials.length : 0;
+    const stored = recover ? undefined : await readPrivate(config.stateFile, 'routing state');
+    const state = reconcileState(stored, credentials, recover);
     const result = await operation(state, credentials);
     validateState(state);
     await atomicWrite(config.stateFile, state);
     return result;
   } finally {
-    await handle.close();
-    await rm(lock, { force: true });
+    try { await handle.close(); } finally { await rm(lock, { force: true }); }
   }
 }
 
@@ -209,12 +229,14 @@ export async function claimClaudeCredential(config, excludedIds = [], now = Date
 export async function markClaudeUnavailable(config, credential, { status, retryAt, reason }, now = Date.now()) {
   if (!['cooldown', 'exhausted'].includes(status)
       || !(retryAt === null || (Number.isSafeInteger(retryAt) && retryAt >= 0))
-      || (status === 'cooldown' && (retryAt === null || retryAt <= now))) {
+      || (status === 'cooldown' && retryAt === null)) {
     throw failure('invalid unavailability update');
   }
-  const safeReason = typeof reason === 'string' && REASON.test(reason)
-    && !config.credentials.some(key => reason.includes(key.apiKey)) ? reason : 'unavailable';
+  // A short cooldown can elapse during attempt cleanup before state persistence.
+  if (status === 'cooldown' && retryAt <= now) return;
   await withState(config, (state, credentials) => {
+    const safeReason = typeof reason === 'string' && REASON.test(reason)
+      && !credentials.some(key => reason.includes(key.apiKey)) ? reason : 'unavailable';
     const current = credentials.find(key => key.id === credential.id
       && key.fingerprint === credential.fingerprint
       && key.quotaGroup === credential.quotaGroup);
@@ -229,9 +251,17 @@ export async function markClaudeUnavailable(config, credential, { status, retryA
   });
 }
 
+// Read-only status inspection: never creates directories, acquires locks, or rewrites state.
 export async function getClaudeCredentialStatus(config, now = Date.now()) {
-  return withState(config, (state, credentials) => ({
-    mode: credentials.length ? 'api-pool' : 'oauth-only',
+  const value = await readPrivate(config.keysFile, 'configuration');
+  const credentials = value === undefined ? [] : validateKeys(value);
+  config.credentials = credentials;
+  config.mode = credentials.length ? 'api-pool' : 'oauth-only';
+  if (!credentials.length) return { mode: 'oauth-only', cursor: 0, keys: [] };
+  const stored = await readPrivate(config.stateFile, 'routing state');
+  const state = reconcileState(stored, credentials);
+  return {
+    mode: 'api-pool',
     cursor: state.cursor,
     keys: credentials.map(credential => {
       const entry = state.keys[credential.id];
@@ -244,7 +274,7 @@ export async function getClaudeCredentialStatus(config, now = Date.now()) {
         reason: entry.reason,
       };
     }),
-  }));
+  };
 }
 
 export async function resetClaudeCredentials(config, ids = []) {
@@ -258,31 +288,59 @@ export async function resetClaudeCredentials(config, ids = []) {
 }
 
 function resetFromText(text, now) {
-  // Anthropic's workspace/user-defined spend-limit response names a reset date.
-  const regain = /\bYou will regain access on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}) UTC\b/.exec(text);
+  // Anthropic's workspace/user-defined spend-limit response names a UTC reset date/time.
+  const regain = /\bYou will regain access on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}(?::\d{2})?) UTC\b/i.exec(text);
   if (regain) {
-    const value = Date.parse(`${regain[1]}T${regain[2]}:00Z`);
+    const time = regain[2].length === 5 ? `${regain[2]}:00` : regain[2];
+    const value = Date.parse(`${regain[1]}T${time}Z`);
     return Number.isFinite(value) && value > now ? value : null;
   }
-  const match = /(?:reset|resets|until|on|at)\s+(?:(?:at|on)\s+)?(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?)/i.exec(text);
-  const value = match ? Date.parse(match[1]) : NaN;
+  const datedUtc = /\b(?:reset|resets|until|on|at)\s+(?:(?:at|on)\s+)?(\d{4}-\d{2}-\d{2})\s+at\s+(\d{2}:\d{2}(?::\d{2})?)\s*UTC\b/i.exec(text);
+  if (datedUtc) {
+    const time = datedUtc[2].length === 5 ? `${datedUtc[2]}:00` : datedUtc[2];
+    const value = Date.parse(`${datedUtc[1]}T${time}Z`);
+    return Number.isFinite(value) && value > now ? value : null;
+  }
+  const iso = /\b(?:reset|resets|until|on|at)\s+(?:(?:at|on)\s+)?(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?)(?!\s+at\s+\d{2}:\d{2})\b/i.exec(text);
+  const value = iso ? Date.parse(iso[1]) : NaN;
   return Number.isFinite(value) && value > now ? value : null;
 }
 
 function parseAnthropicErrorPayload(text) {
-  const firstLine = text.split('\n', 1)[0];
-  const start = firstLine.indexOf('{');
-  const end = firstLine.lastIndexOf('}');
-  if (start === -1 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(firstLine.slice(start, end + 1));
-    if (parsed?.type === 'error' && parsed.error && typeof parsed.error === 'object') {
-      return {
-        type: typeof parsed.error.type === 'string' ? parsed.error.type : null,
-        message: typeof parsed.error.message === 'string' ? parsed.error.message : null,
-      };
+  // Scan balanced JSON objects across the entire error message so multiline /
+  // pretty-printed bodies and trailing metadata segments still parse cleanly.
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
     }
-  } catch { /* non-JSON body */ }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') {
+      if (depth === 0) start = index;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        try {
+          const parsed = JSON.parse(text.slice(start, index + 1));
+          if (parsed?.type === 'error' && parsed.error && typeof parsed.error === 'object') {
+            return {
+              type: typeof parsed.error.type === 'string' ? parsed.error.type : null,
+              message: typeof parsed.error.message === 'string' ? parsed.error.message : null,
+            };
+          }
+        } catch { /* keep scanning */ }
+        start = -1;
+      }
+    }
+  }
   return null;
 }
 
@@ -292,11 +350,12 @@ function parseAnthropicErrorPayload(text) {
 export function classifyOmpQuotaMessage(errorMessage, now = Date.now()) {
   if (typeof errorMessage !== 'string' || !errorMessage.trim()) return null;
   const trimmed = errorMessage.trim();
-  const statusMatch = /^(?:API Error:\s*)?(\d{3})\b/i.exec(trimmed);
+  const statusMatch = /^(?:(?:API\s+)?Error:\s*)?(\d{3})\b/i.exec(trimmed);
   const httpStatus = statusMatch ? Number(statusMatch[1]) : null;
   const payload = parseAnthropicErrorPayload(trimmed);
   const errorType = payload?.type ?? null;
-  const bodyText = payload?.message ?? trimmed.split('\n', 1)[0];
+  const bodyText = payload?.message
+    ?? trimmed.split('\n').filter(line => !/^raw-http-request=/i.test(line.trim())).join('\n');
   if (httpStatus === 401 || httpStatus === 403
       || ['authentication_error', 'permission_error', 'oauth_not_allowed_for_organization'].includes(errorType)) {
     return null;
@@ -314,11 +373,13 @@ export function classifyOmpQuotaMessage(errorMessage, now = Date.now()) {
       || /\bInsufficient (?:API )?credits\b/i.test(bodyText))) {
     return { status: 'exhausted', retryAt: null, reason: 'credit-balance' };
   }
-  if (httpStatus === 429 && (['rate_limit_error', 'rate_limit_reached'].includes(errorType)
-      || /\brate[_ ]limit/i.test(bodyText) || /\btoo many requests\b/i.test(bodyText))) {
+  const rateLimitType = ['rate_limit_error', 'rate_limit_reached'].includes(errorType);
+  if (rateLimitType || (httpStatus === 429 && (/\brate[_ ]limit/i.test(bodyText) || /\btoo many requests\b/i.test(bodyText)))) {
     const retryMatch = /\bretry-after-ms=(\d+)\b/.exec(trimmed);
     const retryMs = retryMatch ? Number(retryMatch[1]) : NaN;
-    const cooldownMs = Number.isSafeInteger(retryMs) && retryMs > 0 ? retryMs : RATE_LIMIT_COOLDOWN_MS;
+    const cooldownMs = Number.isFinite(retryMs) && retryMs > 0
+      ? Math.min(Math.max(Math.trunc(retryMs), MIN_RATE_LIMIT_COOLDOWN_MS), MAX_RATE_LIMIT_COOLDOWN_MS)
+      : RATE_LIMIT_COOLDOWN_MS;
     return { status: 'cooldown', retryAt: now + cooldownMs, reason: 'rate-limit' };
   }
   return null;

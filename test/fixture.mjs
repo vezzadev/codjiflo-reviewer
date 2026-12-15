@@ -16,6 +16,8 @@ export async function isolatedGitEnv(temp, inherited = process.env) {
   await writeFile(gitConfig, '');
   const env = sanitizeGitEnv(inherited);
   delete env.CODJIFLO_GIT_CACHE_DIR;
+  delete env.CODJIFLO_ANTHROPIC_KEYS_FILE;
+  delete env.CODJIFLO_CLAUDE_STATE_FILE;
   return { ...env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, XDG_CACHE_HOME: xdgCache, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 }
 

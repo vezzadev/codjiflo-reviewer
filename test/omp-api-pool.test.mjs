@@ -4,9 +4,10 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PRESETS } from '../src/commands.mjs';
-import { OMP_REVIEW_CONFIG, runReviewer } from '../src/runner.mjs';
+import { hasAnthropicApiKeyOverride, OMP_REVIEW_CONFIG, runReviewer } from '../src/runner.mjs';
 import { configureClaudeCredentials, getClaudeCredentialStatus, loadClaudeCredentials } from '../src/claude-credentials.mjs';
 import reviewExtension from '../src/omp-review-extension.mjs';
+import { isolatedGitEnv } from './fixture.mjs';
 
 const okResult = { verdict: 'APPROVE', summary: 'Clean review.', findings: [], resolutions: {} };
 
@@ -109,19 +110,46 @@ test('API pool consumes keys round-robin with isolated PI_CODING_AGENT_DIR, mode
   }
 });
 
-test('skips copying models.yml when it defines an apiKey override', async t => {
+test('hasAnthropicApiKeyOverride scopes to active providers.anthropic.apiKey and supports OMP_AGENT_DIR', async t => {
+  assert.equal(hasAnthropicApiKeyOverride('providers:\n  openai:\n    apiKey: sk-openai\n  anthropic:\n    # apiKey: commented-out\n    modelOverrides:\n      claude-opus-5-5:\n        contextWindow: 500000\n'), false);
+  assert.equal(hasAnthropicApiKeyOverride('providers:\n  anthropic:\n    apiKey: sk-ant-override\n'), true);
+  assert.equal(hasAnthropicApiKeyOverride('{"providers":{"anthropic":{"apiKey":"sk-ant-override"}}}'), true);
+  assert.equal(hasAnthropicApiKeyOverride('{"providers":{"openai":{"apiKey":"sk-openai"}}}'), false);
+
+  const modelsWithOtherKey = 'providers:\n  openai:\n    apiKey: sk-openai\n  anthropic:\n    # apiKey: ignored\n    modelOverrides:\n      claude-opus-5-5:\n        contextWindow: 500000\n';
   const f = await setupPoolFixture(t, {
     keys: [{ id: 'api-1', apiKey: 'sk-ant-test-key-one', quotaGroup: 'g1' }],
-    modelsYml: 'providers:\n  anthropic:\n    apiKey: sk-ant-override\n',
     scriptBody: `
       console.log(JSON.stringify({ type: 'tool_execution_start', toolName: 'final_review', toolCallId: 'r1', args: ${JSON.stringify(okResult)} }));
       console.log(JSON.stringify({ type: 'tool_execution_end', toolName: 'final_review', toolCallId: 'r1', isError: false, result: { details: { accepted: true } } }));
       console.log(JSON.stringify({ type: 'agent_end', isTerminal: true, messages: [{ role: 'assistant', stopReason: 'stop', content: [] }] }));
     `,
   });
-  await runReviewer({ preset: PRESETS['opus-xhigh'], prompt: 'Review.', cwd: f.cwd, temp: f.temp, env: f.env, logStream: 'withheld' });
-  const calls = await f.invocations();
-  assert.equal(calls[0].copiedModelsYml, null);
+  const customAgentDir = path.join(f.temp, 'custom-omp-dir');
+  await mkdir(customAgentDir, { recursive: true });
+  await writeFile(path.join(customAgentDir, 'models.yml'), modelsWithOtherKey, { mode: 0o600 });
+  await runReviewer({
+    preset: PRESETS['opus-xhigh'], prompt: 'Review.', cwd: f.cwd, temp: f.temp,
+    env: { ...f.env, OMP_AGENT_DIR: customAgentDir }, logStream: 'withheld',
+  });
+  assert.equal((await f.invocations())[0].copiedModelsYml, modelsWithOtherKey);
+
+  // Skip copy when providers.anthropic.apiKey is set.
+  await writeFile(path.join(customAgentDir, 'models.yml'), 'providers:\n  anthropic:\n    apiKey: sk-ant-override\n', { mode: 0o600 });
+  await runReviewer({
+    preset: PRESETS['opus-xhigh'], prompt: 'Review.', cwd: f.cwd, temp: f.temp,
+    env: { ...f.env, OMP_AGENT_DIR: customAgentDir }, logStream: 'withheld',
+  });
+  assert.equal((await f.invocations())[1].copiedModelsYml, null);
+
+  // isolatedGitEnv clears host CODJIFLO_ANTHROPIC_KEYS_FILE and CODJIFLO_CLAUDE_STATE_FILE.
+  const iso = await isolatedGitEnv(f.temp, {
+    ...process.env,
+    CODJIFLO_ANTHROPIC_KEYS_FILE: '/host/prod-keys.json',
+    CODJIFLO_CLAUDE_STATE_FILE: '/host/prod-state.json',
+  });
+  assert.equal(iso.CODJIFLO_ANTHROPIC_KEYS_FILE, undefined);
+  assert.equal(iso.CODJIFLO_CLAUDE_STATE_FILE, undefined);
 });
 
 test('exhausts API pool across credit-balance, spend-limit (with quotaGroup), and 429 before falling back to OMP OAuth', async t => {
@@ -198,19 +226,28 @@ test('non-quota 401 auth errors and malformed results fail closed without rotati
   assert.equal(status.keys[1].status, 'ready');
 });
 
-test('redacts pool API keys echoed inside review output and fails closed on insecure keys file', async t => {
+test('redacts pool API keys echoed inside free-text review fields, preserves enums, and fails closed on insecure keys file', async t => {
   const secret = 'sk-ant-echoed-secret-value';
   const f = await setupPoolFixture(t, {
     keys: [{ id: 'api-1', apiKey: secret, quotaGroup: 'g1' }],
     scriptBody: `
-      const review = { verdict: 'APPROVE', summary: 'Found key ' + process.env.ANTHROPIC_API_KEY, findings: [], resolutions: {} };
+      const review = {
+        verdict: 'REQUEST_CHANGES',
+        summary: 'Found key ' + process.env.ANTHROPIC_API_KEY,
+        findings: [{ path: 'src/' + process.env.ANTHROPIC_API_KEY, side: 'RIGHT', start_line: 1, line: 1, priority: 'P1', disposition: 'blocking', title: 'Key ' + process.env.ANTHROPIC_API_KEY, body: 'Body ' + process.env.ANTHROPIC_API_KEY }],
+        resolutions: {},
+      };
       console.log(JSON.stringify({ type: 'tool_execution_start', toolName: 'final_review', toolCallId: 'r1', args: review }));
       console.log(JSON.stringify({ type: 'tool_execution_end', toolName: 'final_review', toolCallId: 'r1', isError: false, result: { details: { accepted: true } } }));
       console.log(JSON.stringify({ type: 'agent_end', isTerminal: true, messages: [{ role: 'assistant', stopReason: 'stop', content: [] }] }));
     `,
   });
   const res = await runReviewer({ preset: PRESETS['opus-xhigh'], prompt: 'Review.', cwd: f.cwd, temp: f.temp, env: f.env, logStream: 'withheld' });
+  assert.equal(res.verdict, 'REQUEST_CHANGES');
   assert.equal(res.summary, 'Found key [REDACTED]');
+  assert.equal(res.findings[0].path, 'src/[REDACTED]');
+  assert.equal(res.findings[0].title, 'Key [REDACTED]');
+  assert.equal(res.findings[0].body, 'Body [REDACTED]');
 
   await chmod(f.keysFile, 0o644);
   await assert.rejects(

@@ -39,7 +39,10 @@ async function promptConfiguration() {
         hidden = false;
         process.stdout.write('\n');
       }
-      if (!apiKey && keys.length > 0) break;
+      if (!apiKey) {
+        if (keys.length === 0) throw new Error('Claude credentials: configuration must contain at least one key');
+        break;
+      }
       const quotaGroup = (await reader.question(`${id} quota group [${id}]: `, { signal: cancellation.signal })).trim() || id;
       keys.push({ id, apiKey, quotaGroup });
     }
@@ -49,20 +52,23 @@ async function promptConfiguration() {
   }
 }
 
+async function readStdinJson() {
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of process.stdin) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    totalBytes += buffer.length;
+    if (totalBytes > 65536) throw new Error('Configuration input exceeds size limit');
+    chunks.push(buffer);
+  }
+  try { return JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf8')); }
+  catch { throw new Error('Invalid configuration JSON'); }
+}
+
 try {
   const [command, ...args] = process.argv.slice(2);
   if (command === 'configure' && (args.length === 0 || (args.length === 1 && args[0] === '--stdin'))) {
-    let value;
-    if (args[0] === '--stdin') {
-      let input = '';
-      for await (const chunk of process.stdin) {
-        input += chunk;
-        if (Buffer.byteLength(input) > 65536) throw new Error('Configuration input exceeds size limit');
-      }
-      try { value = JSON.parse(input); } catch { throw new Error('Invalid configuration JSON'); }
-    } else {
-      value = await promptConfiguration();
-    }
+    const value = args[0] === '--stdin' ? await readStdinJson() : await promptConfiguration();
     await configureClaudeCredentials(process.env, value);
     console.log(`Configured ${value.keys.length} Anthropic API key${value.keys.length === 1 ? '' : 's'} in the private local credential file.`);
   } else if (command === 'status' && args.length === 0) {

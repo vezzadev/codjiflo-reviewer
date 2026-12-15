@@ -326,10 +326,72 @@ function ompAttemptEnv(env, runtimeEnv, hindsightConfigPath, contractPath, { aut
   return base;
 }
 
+function stripYamlComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let index = 0; index < line.length; index++) {
+    const ch = line[index];
+    if (quote) {
+      if (quote === '"' && escaped) { escaped = false; continue; }
+      if (quote === '"' && ch === '\\') { escaped = true; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '#' && (index === 0 || /\s/.test(line[index - 1]))) return line.slice(0, index);
+  }
+  return line;
+}
+
+// Detect an active (non-comment) providers.anthropic.apiKey entry in models.yml
+// without dropping the file for other providers' apiKey settings or comments.
+export function hasAnthropicApiKeyOverride(content) {
+  const trimmed = content.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return Boolean(parsed?.providers?.anthropic && Object.hasOwn(parsed.providers.anthropic, 'apiKey'));
+    } catch { /* fall through to line scanner for flow YAML */ }
+  }
+  const lines = content.split(/\r?\n/).map(stripYamlComment);
+  let providersIndent = null;
+  let anthropicIndent = null;
+  for (const raw of lines) {
+    if (!raw.trim()) continue;
+    const indent = raw.match(/^\s*/)[0].length;
+    const text = raw.trim();
+    if (providersIndent === null) {
+      if (/^["']?providers["']?\s*:/.test(text)) {
+        providersIndent = indent;
+        const inline = text.replace(/^["']?providers["']?\s*:/, '').trim();
+        if (inline && /["']?anthropic["']?\s*:[\s\S]*["']?apiKey["']?\s*:/.test(inline)) return true;
+      }
+      continue;
+    }
+    if (indent <= providersIndent) {
+      providersIndent = null;
+      anthropicIndent = null;
+      if (/^["']?providers["']?\s*:/.test(text)) providersIndent = indent;
+      continue;
+    }
+    if (anthropicIndent !== null && indent <= anthropicIndent) anthropicIndent = null;
+    if (anthropicIndent === null) {
+      if (/^["']?anthropic["']?\s*:/.test(text)) {
+        anthropicIndent = indent;
+        const inline = text.replace(/^["']?anthropic["']?\s*:/, '').trim();
+        if (inline && /(?:^|[{,\s])["']?apiKey["']?\s*:/.test(inline)) return true;
+      }
+      continue;
+    }
+    if (/^["']?apiKey["']?\s*:/.test(text)) return true;
+  }
+  return false;
+}
+
 async function prepareApiAgentDir(env, scratch) {
   const apiAgentDir = join(scratch, 'omp-api-agent');
   await mkdir(apiAgentDir, { mode: 0o700 });
-  let sourceDir = env.PI_CODING_AGENT_DIR;
+  let sourceDir = env.PI_CODING_AGENT_DIR || env.OMP_AGENT_DIR;
   if (!sourceDir) {
     let home;
     try { home = env.HOME || env.USERPROFILE || homedir(); } catch { home = undefined; }
@@ -342,8 +404,8 @@ async function prepareApiAgentDir(env, scratch) {
     const info = await handle.stat();
     if (!info.isFile()) return apiAgentDir;
     const content = await handle.readFile('utf8');
-    // A models.yml apiKey override outranks ANTHROPIC_API_KEY in OMP.
-    if (/(?:^|[{,\s])["']?apiKey["']?\s*:/m.test(content)) return apiAgentDir;
+    // A models.yml providers.anthropic.apiKey override outranks ANTHROPIC_API_KEY in OMP.
+    if (hasAnthropicApiKeyOverride(content)) return apiAgentDir;
     await writeFile(join(apiAgentDir, 'models.yml'), content, { mode: 0o600 });
   } catch {
     // models.yml is optional; missing or unreadable files fall back to OMP defaults.
@@ -463,6 +525,8 @@ async function runOmpAttempt({
     throw new Error(out.redact(`OMP review ${failureStatus(error)}.${diagnostic ? `\n${diagnostic}` : ` ${logs}`}`));
   } finally {
     transcript?.end();
+    out.end();
+    err.end();
     await rm(scratch, { recursive: true, force: true });
   }
   try {
@@ -477,13 +541,30 @@ async function runOmpAttempt({
   }
 }
 
-function redactReviewValue(value, redact) {
-  if (typeof value === 'string') return redact(value);
-  if (Array.isArray(value)) return value.map(item => redactReviewValue(item, redact));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactReviewValue(v, redact)]));
-  }
-  return value;
+// Redact only free-text fields in the validated review payload so closed schema
+// enum fields (verdict, side, priority, disposition, resolution status) are never altered.
+function redactReviewResult(review, redact) {
+  if (!review || typeof review !== 'object' || Array.isArray(review)) return review;
+  return {
+    ...review,
+    summary: typeof review.summary === 'string' ? redact(review.summary) : review.summary,
+    findings: Array.isArray(review.findings)
+      ? review.findings.map(finding => (finding && typeof finding === 'object' ? {
+        ...finding,
+        path: typeof finding.path === 'string' ? redact(finding.path) : finding.path,
+        title: typeof finding.title === 'string' ? redact(finding.title) : finding.title,
+        body: typeof finding.body === 'string' ? redact(finding.body) : finding.body,
+      } : finding))
+      : review.findings,
+    resolutions: review.resolutions && typeof review.resolutions === 'object' && !Array.isArray(review.resolutions)
+      ? Object.fromEntries(Object.entries(review.resolutions).map(([id, entry]) => [
+        id,
+        entry && typeof entry === 'object'
+          ? { ...entry, reason: typeof entry.reason === 'string' ? redact(entry.reason) : entry.reason }
+          : entry,
+      ]))
+      : review.resolutions,
+  };
 }
 
 export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], cwd, temp, env = process.env, logStream = 'live', timeoutMs = REVIEW_TIMEOUT_MS }) {
@@ -536,7 +617,7 @@ export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], 
           authMode: 'api-key', apiKey: credential.apiKey, remainingMs, out, err,
           currentSecrets: [...knownSecrets],
         });
-        if (attempt.result) return redactReviewValue(attempt.result, out.redact);
+        if (attempt.result) return redactReviewResult(attempt.result, out.redact);
         await markClaudeUnavailable(credentialPool, credential, attempt.quota);
         console.log(`OMP route: API credential ${credential.id} unavailable (${attempt.quota.reason})`);
       }
@@ -546,7 +627,7 @@ export async function runReviewer({ preset, prompt, evidenceDir, priorIds = [], 
       model, effort: preset.effort, prompt, priorIds, cwd, parent, env, logStream,
       authMode: 'oauth', remainingMs, out, err, currentSecrets: [...knownSecrets],
     });
-    return redactReviewValue(fallback.result, out.redact);
+    return redactReviewResult(fallback.result, out.redact);
   } catch (error) {
     throw new Error(out.redact(error?.message ?? 'OMP review failed'));
   } finally {
