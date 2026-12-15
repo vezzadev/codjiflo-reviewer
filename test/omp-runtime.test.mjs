@@ -47,7 +47,7 @@ await writeFile(process.env.CAPTURE, JSON.stringify({
   hindsightConfigMode: (await stat(hindsightConfigPath)).mode & 511,
   contract: JSON.parse(await readFile(contractPath, 'utf8')),
   contractMode: (await stat(contractPath)).mode & 511,
-  env: Object.fromEntries([...names, 'HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR', 'HINDSIGHT_DISABLED', 'HINDSIGHT_CONFIG', 'HINDSIGHT_API_TOKEN', 'HINDSIGHT_API_URL', 'CODJIFLO_REVIEW_CONTRACT'].map(name => [name, process.env[name]])),
+  env: Object.fromEntries([...names, 'HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR', 'HINDSIGHT_DISABLED', 'HINDSIGHT_DISABLE_HOOKS', 'HINDSIGHT_CONFIG', 'HINDSIGHT_API_TOKEN', 'HINDSIGHT_API_URL', 'CODJIFLO_REVIEW_CONTRACT'].map(name => [name, process.env[name]])),
   cwd: process.cwd(),
 }));
 for (const name of names) await writeFile(join(process.env[name], 'runtime-lock'), 'private');
@@ -65,6 +65,7 @@ console.log(events.map(event => JSON.stringify(event)).join('\\n'));
     CAPTURE: capture,
     MODE: mode,
     HINDSIGHT_DISABLED: 'false',
+    HINDSIGHT_DISABLE_HOOKS: '',
     HINDSIGHT_CONFIG: '/host/hindsight-must-not-be-used.json',
     HINDSIGHT_API_TOKEN: 'host-hindsight-token',
     HINDSIGHT_API_URL: 'https://hindsight.invalid',
@@ -96,6 +97,7 @@ for (const name of Object.keys(PRESETS).filter(name => PRESETS[name].runner === 
     assert.deepEqual(capture.contract, { priorIds: [] });
     assert.equal(capture.contractMode, 0o600);
     assert.equal(capture.env.HINDSIGHT_DISABLED, 'true');
+    assert.equal(capture.env.HINDSIGHT_DISABLE_HOOKS, '1');
     assert.equal(capture.env.HINDSIGHT_API_TOKEN, undefined);
     assert.equal(capture.env.HINDSIGHT_API_URL, undefined);
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'OMP_AGENT_DIR']) assert.equal(capture.env[key], f.env[key]);

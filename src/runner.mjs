@@ -302,6 +302,7 @@ function reviewerEnv(env, runtimeEnv, hindsightConfigPath, contractPath) {
     ...inherited,
     ...runtimeEnv,
     HINDSIGHT_DISABLED: 'true',
+    HINDSIGHT_DISABLE_HOOKS: '1',
     HINDSIGHT_CONFIG: hindsightConfigPath,
     ...(contractPath ? { CODJIFLO_REVIEW_CONTRACT: contractPath } : {}),
   };
