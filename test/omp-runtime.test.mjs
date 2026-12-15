@@ -60,6 +60,8 @@ console.log(events.map(event => JSON.stringify(event)).join('\\n'));
   const env = {
     ...process.env,
     CODJIFLO_OMP_BIN: cli,
+    CODJIFLO_ANTHROPIC_KEYS_FILE: join(temp, 'no-anthropic-keys.json'),
+    CODJIFLO_CLAUDE_STATE_FILE: join(temp, 'no-claude-routing.json'),
     CAPTURE: capture,
     MODE: mode,
     HINDSIGHT_DISABLED: 'false',

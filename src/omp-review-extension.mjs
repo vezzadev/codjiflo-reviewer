@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { classifyOmpQuotaMessage } from './claude-credentials.mjs';
 
 export const REVIEW_TOOLS = ['read', 'grep', 'glob', 'find', 'bash', 'final_review'];
 
@@ -88,15 +89,21 @@ export default function reviewExtension(pi) {
   // time limit instead of letting OMP exit with its error. Stops are counted,
   // not messages: each of OMP's internal retries also ends an assistant message.
   let lastAssistant = 'none';
+  let lastErrorMessage;
   let failedStops = 0;
   pi.on('message_end', event => {
     if (event?.message?.role !== 'assistant') return;
     lastAssistant = event.message.stopReason === 'error' ? 'failed' : 'completed';
+    lastErrorMessage = event.message.stopReason === 'error' ? event.message.errorMessage : undefined;
     if (lastAssistant === 'completed') failedStops = 0;
   });
   pi.on('session_stop', () => {
     if (submitted) return;
-    if (lastAssistant === 'failed' && ++failedStops >= 2) return;
+    if (lastAssistant === 'failed') {
+      const terminalProviderError = classifyOmpQuotaMessage(lastErrorMessage) !== null
+        || /^(?:API Error:\s*)?40[13]\b/i.test(typeof lastErrorMessage === 'string' ? lastErrorMessage.trim() : '');
+      if (terminalProviderError || ++failedStops >= 2) return;
+    }
     return { decision: 'block', reason: 'Submit your review using final_review before ending. Continue required analysis while evidence and tools remain available.' };
   });
 }
